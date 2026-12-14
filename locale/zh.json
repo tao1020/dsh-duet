@@ -1,1 +1,1 @@
-{"meta":{"title":"Duet","description":"在设置中选择两款模型。Pilot 负责规划和验收，Operator 在子会话中使用工具。默认关闭。"}}
+{"meta":{"title":"Duet","description":"Pilot 跟随会话模型，Operator 并行执行，Reviewer 独立只读审查。默认关闭。可按会话切换，在左栏查看本机记录和用量。"}}

@@ -1,0 +1,235 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { mkdtemp, realpath, symlink, writeFile, rm } from 'node:fs/promises'
+import { join, dirname, basename } from 'node:path'
+import { tmpdir } from 'node:os'
+import { execFileSync } from 'node:child_process'
+import { Circuit, ResourceQueue, invalidate, newTurn, reserve, trackCall, watch } from './scheduler.js'
+import { Ledger, excerpt, usageOf } from './ledger.js'
+import { workspace, preflight } from './workspace.js'
+import { dashboard, register } from './dashboard.js'
+import { prepare, guardOperator, observe } from './protocol.js'
+import { Readable } from 'node:stream'
+const signal = new AbortController().signal
+async function temporary(t, prefix) {
+  const dir = await realpath(tmpdir()),
+    root = await mkdtemp(join(dir, prefix))
+  t.after(async () => {
+    assert.equal(await realpath(root), root)
+    assert.equal(dirname(root), dir)
+    assert.ok(basename(root).startsWith(prefix))
+    await rm(root, { recursive: true })
+  })
+  return root
+}
+
+test('required skills block execution until actually loaded; no general command list', () => {
+  const job = prepare({
+    goal: 'read',
+    plan: 'inspect',
+    constraints: 'local',
+    scope: ['a'],
+    acceptance: 'check',
+    evidence: 'line',
+    skills: ['example'],
+  })
+  const cmd = { name: 'bash', arguments: { command: 'npm test' } }
+  assert.match(guardOperator(job, cmd), /skills/)
+  observe(job, { name: 'skill', arguments: { name: 'example' } }, { isError: false })
+  assert.equal(guardOperator(job, cmd), undefined)
+  assert.match(guardOperator(job, { name: 'bash', arguments: { command: 'git commit' } }), /Pilot/)
+  assert.match(guardOperator(job, { name: 'bash', arguments: { command: 'git push' } }), /Pilot/)
+})
+
+test('restart preserves unresolved evidence and preferences without replay', async (t) => {
+  const home = await temporary(t, 'duet-ledger-')
+  const a = new Ledger(home)
+  a.set('test', 'off')
+  a.begin('id', 'test', 'Operator', { provider: 'test', model: 'test' }, 'read', 1)
+  a.report('id', 'SUBMITTED', 'line 3')
+  a.close()
+  const b = new Ledger(home)
+  assert.equal(b.mode('test'), 'off')
+  assert.equal(b.unresolved('test')[0].evidence, 'line 3')
+  b.close()
+})
+
+test('dashboard: local authenticated owner only, stale updates rejected, independent session overrides', async () => {
+  const ledger = new Ledger(),
+    runtime = {
+      ledger,
+      running: new Map(),
+      pending: new Map(),
+      enabled: (a) => ledger.mode(a.id) === 'on',
+      releasePilots() {},
+    }
+  const config = { operator: { get: () => ({ provider: 'demo', model: 'model' }) } }
+  const req = { action: 'mode', session: 'a', previous: 'inherit', mode: 'on' }
+  let handler
+  register(
+    {
+      getOrigin: () => 'http://127.0.0.1:1234',
+      register: (route) => {
+        assert.equal(route.auth, 'required')
+        handler = route.handler
+      },
+    },
+    runtime,
+    config,
+  )
+  async function send(origin, kind) {
+    const input = Readable.from([Buffer.from(JSON.stringify(req))])
+    input.method = 'POST'
+    input.socket = { remoteAddress: '127.0.0.1' }
+    input.headers = { origin, host: '127.0.0.1:1234', 'content-type': 'application/json' }
+    const output = {
+      statusCode: 200,
+      setHeader() {},
+      end(text) {
+        this.body = JSON.parse(text)
+      },
+    }
+    await handler(input, output, { principal: { kind } })
+    return output
+  }
+  assert.equal((await send('https://other.invalid', 'owner')).statusCode, 403)
+  assert.equal((await send('http://127.0.0.1:1234', 'guest')).statusCode, 403)
+  assert.equal((await send('http://127.0.0.1:1234', 'owner')).body.enabled, true)
+  assert.equal((await send('http://127.0.0.1:1234', 'owner')).statusCode, 400)
+  assert.equal(dashboard(runtime, config, { action: 'status', session: 'b' }).enabled, false)
+  ledger.close()
+})
+
+test('FIFO for conflicting resources only, cancellation and timeout do not evict holder', async () => {
+  const queue = new ResourceQueue(),
+    abort = new AbortController()
+  const release = await queue.acquire('one', ['file', 'port'], signal)
+  const blocked = queue.acquire('two', ['port'], abort.signal)
+  const other = await queue.acquire('other', ['unrelated'], signal)
+  assert.deepEqual(queue.snapshot().at(-1).blockers, ['one'])
+  abort.abort()
+  await assert.rejects(blocked, /abort/i)
+  await assert.rejects(queue.acquire('waiting', ['file'], signal, 5), /timed out/)
+  assert.equal(queue.snapshot().length, 2)
+  other()
+  release()
+  release()
+  assert.deepEqual(queue.snapshot(), [])
+})
+test('5 per turn, dependency gate and transitive version invalidation', () => {
+  const t = newTurn()
+  for (let i = 0; i < 5; i++) reserve(t, {}, String(i))
+  assert.throws(() => reserve(t, {}, '6'), /limit/)
+  assert.ok(reserve(newTurn(), {}, '6'))
+  const a = t.active.get('0')
+  t.active.delete('0')
+  t.history.set('0', a)
+  assert.throws(() => reserve(t, { dependsOn: ['0'] }, 'x'), /dependency/)
+  a.decision = 'ACCEPT'
+  const b = reserve(t, { dependsOn: ['0'] }, 'b')
+  assert.equal(invalidate(t, '0', 2).size, 2)
+  assert.equal(b.stop.signal.aborted, true)
+  assert.equal(t.active.get('1').stop.signal.aborted, false)
+})
+test('transient retry budget, no replay after effects, quota not retried', async () => {
+  let now = 0,
+    tries = 0
+  const circuit = new Circuit(
+    async (n) => {
+      now += n
+    },
+    () => now,
+  )
+  const fail = async () => {
+    tries++
+    throw Error('502')
+  }
+  await circuit.run('p', {}, signal, fail)
+  assert.equal(tries, 3)
+  assert.equal(now, 3000)
+  await circuit.run('p', { effects: true }, signal, fail)
+  assert.equal(tries, 4)
+  await circuit.run('other', {}, signal, async () => {
+    tries++
+    throw Error('429 quota exhausted')
+  })
+  assert.equal(tries, 5)
+})
+test('watchdog and identical-call breaker', () => {
+  const job = { started: 0, progress: 0 }
+  watch(job, 180000)
+  assert.ok(job.checking)
+  assert.match(watch(job, 300000), /progress/)
+  job.longRunning = true
+  assert.equal(watch(job, 300000), undefined)
+  assert.match(watch(job, 1800000), /deadline/)
+  for (let i = 0; i < 4; i++) trackCall(job, { name: 'read', arguments: { file_path: 'a' } })
+  assert.match(job.failure, /Repeated/)
+})
+test('unknown usage is not zero, retention preserves totals and unfinished work', () => {
+  const l = new Ledger(),
+    model = { provider: 'a', model: 'b' }
+  l.set('a', 'off')
+  assert.equal(l.mode('a'), 'off')
+  assert.equal(l.mode('b'), 'inherit')
+  l.begin('1', 'a', 'Pilot', model, 'example', 10)
+  l.begin('2', 'b', 'Reviewer', model, 'unfinished', 10)
+  l.usage(
+    '1',
+    usageOf({
+      type: 'assistant/message',
+      data: { usage: { inputTokens: 10, cacheReadTokens: 5, outputTokens: 3, reasoningTokens: 2 } },
+    }),
+  )
+  l.finish('1', 'ACCEPT', false, 20)
+  l.finish('1', 'ACCEPT', false, 21)
+  l.prune(30)
+  for (const period of ['day', 'week', 'month']) {
+    const s = l.summary(period)
+    assert.equal(s.totals[0].tokens, 18)
+    assert.equal(s.totals[0].runs, 1)
+    assert.equal(s.history.length, 1)
+  }
+  assert.equal(l.unresolved('b').length, 1)
+  assert.equal(l.summary().history[0].tokens, null)
+  assert.ok(!excerpt('token=abcdef').includes('abcdef'))
+  l.close()
+})
+test('temporary real Git checkout: sibling worktree, target collisions and symlink protection', async (t) => {
+  const root = await temporary(t, 'duet-test-')
+  function git(...args) {
+    execFileSync(
+      'git',
+      [
+        '-C',
+        root,
+        '-c',
+        'core.hooksPath=/dev/null',
+        '-c',
+        'commit.gpgsign=false',
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.invalid',
+        ...args,
+      ],
+      { stdio: 'pipe' },
+    )
+  }
+  git('init')
+  await writeFile(join(root, 'a'), 'original')
+  git('add', 'a')
+  git('commit', '-m', 'test')
+  const parent = { ctx: { get: () => ({ host: () => undefined, ensure: () => root }) } }
+  const ws = await workspace(parent, { scope: ['a'] }, signal)
+  await preflight(ws, signal)
+  await writeFile(join(root, 'a'), 'user edit')
+  await assert.rejects(preflight(ws, signal), /Existing changes/)
+  await symlink('a', join(root, 'alias'))
+  await assert.rejects(preflight({ ...ws, files: ['alias'] }, signal), /Symlink/)
+  git('worktree', 'add', '--detach', 'linked', 'HEAD')
+  const isolated = await workspace(parent, { scope: ['a'], worktree: join(root, 'linked') }, signal)
+  assert.equal(isolated.repo, ws.repo)
+  await preflight(isolated, signal)
+  await assert.rejects(workspace(parent, { scope: ['a'], worktree: root }, signal), /separate/)
+})

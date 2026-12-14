@@ -1,13 +1,13 @@
 {
   "name": "dsh-duet",
-  "version": "0.1.0",
-  "description": "Pilot plans and reviews. Operator runs tools in a separate DSH session.",
+  "version": "0.3.0",
+  "description": "Strict Pilot: Pilot decides and reviews evidence; Operator executes scoped orders in separate DSH sessions.",
   "type": "module",
   "private": true,
   "engines": { "dsh": "^0.3.0-rc.1" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./icon": "./icon.svg", "./locale/*.json": "./locale/*.json" },
-  "files": ["index.js", "client.js", "cordis.patch.yml", "locale", "icon.svg"],
-  "scripts": { "test": "node verify.cjs" },
+  "files": ["index.js", "protocol.js", "client.js", "execution.js", "pilot.js", "ledger.js", "workspace.js", "scheduler.js", "dashboard.js", "cordis.patch.yml", "locale", "icon.svg", "docs"],
+  "scripts": { "test": "node core.test.js && node verify.cjs" },
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

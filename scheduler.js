@@ -1,0 +1,176 @@
+import { setTimeout as sleep } from 'node:timers/promises'
+import { createHash } from 'node:crypto'
+
+// Acquire a complete set atomically. A waiter never owns a partial set and
+// unrelated work may pass it. Expiration never evicts a live owner.
+export class ResourceQueue {
+  #active = new Set()
+  #waiting = []
+  snapshot() {
+    return [...this.#active, ...this.#waiting].map((r) => ({
+      owner: r.owner,
+      since: r.since,
+      waiting: !this.#active.has(r),
+      blockers: [...this.#active].filter((a) => a !== r && conflicts(a, r)).map((a) => a.owner),
+    }))
+  }
+  acquire(owner, keys, signal, timeout = 300_000) {
+    signal.throwIfAborted()
+    return new Promise((resolve, reject) => {
+      const r = { owner, keys: new Set(keys), since: Date.now(), resolve }
+      const cancel = () => {
+        const i = this.#waiting.indexOf(r)
+        if (i < 0) return
+        this.#waiting.splice(i, 1)
+        r.cleanup()
+        reject(signal.reason ?? Error('Duet: resource wait timed out. Check active owners.'))
+        this.#drain()
+      }
+      const timer = setTimeout(cancel, timeout)
+      r.cleanup = () => {
+        clearTimeout(timer)
+        signal.removeEventListener('abort', cancel)
+      }
+      signal.addEventListener('abort', cancel, { once: true })
+      this.#waiting.push(r)
+      this.#drain()
+    })
+  }
+  #drain() {
+    const ahead = [...this.#active]
+    this.#waiting = this.#waiting.filter((r) => {
+      const blocked = ahead.some((a) => conflicts(a, r))
+      ahead.push(r)
+      if (blocked) return true
+      r.cleanup()
+      this.#active.add(r)
+      r.resolve(() => {
+        if (this.#active.delete(r)) this.#drain()
+      })
+      return false
+    })
+  }
+}
+function conflicts(a, b) {
+  for (const k of a.keys) if (b.keys.has(k)) return true
+  return false
+}
+
+export function newTurn() {
+  return {
+    active: new Map(),
+    reviews: new Map(),
+    history: new Map(),
+    versions: new Map(),
+    attempts: 0,
+    integrated: new Set(),
+    counted: new Set(),
+    reminders: 0,
+    reworks: new Map(),
+    verification: new Map(),
+  }
+}
+
+export function reserve(turn, order, id) {
+  if (turn.active.size >= 5) throw Error('Duet: limit 5. Wait for an available slot.')
+  if (turn.reviews.size) throw Error('Duet: review outstanding reports before dispatch.')
+  const dependencies = order.dependsOn ?? []
+  if (dependencies.some((key) => turn.history.get(key)?.decision !== 'ACCEPT')) {
+    throw Error('Duet: dependency missing or not accepted. Resolve it before dispatch.')
+  }
+  const key = order.taskKey ?? id
+  if (!/^[\w.-]{1,80}$/.test(key)) throw Error('Duet: invalid task key.')
+  const version = order.version ?? 1
+  if (!Number.isSafeInteger(version) || version < 1 || version < (turn.versions.get(key) ?? 1))
+    throw Error('Duet: stale version.')
+  if ([...turn.active.values()].some((r) => r.key === key))
+    throw Error('Duet: task still in flight. Cancel or wait before replacing it.')
+  if (version > (turn.versions.get(key) ?? 0)) {
+    invalidate(turn, key, version)
+    turn.reworks.delete(key)
+    turn.versions.set(key, version)
+  }
+  const item = { key, version, id, dependencies, stop: new AbortController(), started: Date.now() }
+  turn.active.set(id, item)
+  return item
+}
+
+export function invalidate(turn, key, version) {
+  const stale = new Set()
+  const rows = [...turn.active.values(), ...turn.history.values()]
+  for (const r of rows) if (r.key === key && r.version < version) stale.add(r.id)
+  for (let size = -1; size !== stale.size; ) {
+    size = stale.size
+    for (const r of rows) if (r.dependencies.some((id) => stale.has(id))) stale.add(r.id)
+  }
+  for (const r of rows)
+    if (stale.has(r.id)) {
+      r.decision = 'SUPERSEDED'
+      r.stop?.abort(Error('Duet: superseded order. Inspect partial changes.'))
+      turn.reviews.delete(r.id)
+    }
+  turn.versions.set(key, version)
+  return stale
+}
+
+export function transient(message) {
+  if (
+    /quota|insufficient|billing|balance|exhausted|permission|denied|unauthorized|model not found|额度|欠费/i.test(
+      message,
+    )
+  )
+    return false
+  return /\b(?:429|502|503|504|ECONNRESET|EAI_AGAIN|ETIMEDOUT)\b|rate[ -]?limit|temporarily unavailable|network error/i.test(
+    message,
+  )
+}
+
+// Only transport failures before effects can be retried. One shared cooldown
+// per provider; other providers and already running orders remain independent.
+export class Circuit {
+  constructor(delay = sleep, clock = Date.now) {
+    this.until = new Map()
+    this.delay = delay
+    this.clock = clock
+  }
+  async run(provider, job, signal, start) {
+    for (let n = 0; ; n++) {
+      signal.throwIfAborted()
+      let ms
+      while ((ms = (this.until.get(provider) ?? 0) - this.clock()) > 0) await this.delay(ms, undefined, { signal })
+      signal.throwIfAborted()
+      let result
+      try {
+        result = await start(n)
+      } catch (error) {
+        result = { stopReason: 'error', diagnostic: String(error).slice(0, 500) }
+      }
+      signal.throwIfAborted()
+      if (result?.stopReason !== 'error' || !transient(result.diagnostic ?? '')) return result
+      this.until.set(provider, Math.max(this.until.get(provider) ?? 0, this.clock() + 1000 * 2 ** n))
+      if (n >= 2 || job.effects || job.failure) return result
+      job.retries = n + 1
+    }
+  }
+}
+
+export function heartbeat(job, now = Date.now()) {
+  job.progress = now
+  job.checking = false
+}
+export function watch(job, now = Date.now()) {
+  const idle = now - job.progress
+  const age = now - job.started
+  if (age >= 1_800_000) return 'Task deadline reached.'
+  if (idle >= 180_000) job.checking = true
+  if (idle >= 300_000 && !job.longRunning) return 'No progress for five minutes.'
+}
+export function trackCall(job, exec) {
+  const signature = createHash('sha256')
+    .update(exec.name + JSON.stringify(exec.arguments ?? {}))
+    .digest('hex')
+  job.repeats = signature === job.last ? job.repeats + 1 : 1
+  job.last = signature
+  if (exec.name !== 'structured_output' && job.repeats >= 4)
+    job.failure ??= 'Repeated identical tool calls. Return BLOCKED.'
+}
