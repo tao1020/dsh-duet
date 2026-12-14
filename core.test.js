@@ -63,7 +63,7 @@ test('dashboard: local authenticated owner only, stale updates rejected, indepen
       enabled: (a) => ledger.mode(a.id) === 'on',
       releasePilots() {},
     }
-  const config = { operator: { get: () => ({ provider: 'demo', model: 'model' }) } }
+  const config = { operator: { get: () => ({ provider: 'demo', model: 'model' }) }, enabled: { get: () => true } }
   const req = { action: 'mode', session: 'a', previous: 'inherit', mode: 'on' }
   let handler
   register(
@@ -94,7 +94,9 @@ test('dashboard: local authenticated owner only, stale updates rejected, indepen
   }
   assert.equal((await send('https://other.invalid', 'owner')).statusCode, 403)
   assert.equal((await send('http://127.0.0.1:1234', 'guest')).statusCode, 403)
-  assert.equal((await send('http://127.0.0.1:1234', 'owner')).body.enabled, true)
+  const accepted = await send('http://127.0.0.1:1234', 'owner')
+  assert.equal(accepted.body.enabled, true)
+  assert.equal(accepted.body.global, true)
   assert.equal((await send('http://127.0.0.1:1234', 'owner')).statusCode, 400)
   assert.equal(dashboard(runtime, config, { action: 'status', session: 'b' }).enabled, false)
   ledger.close()

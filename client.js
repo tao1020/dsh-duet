@@ -19,6 +19,7 @@ window.__ModuleLoader__.load({
       inherit: '跟随全局',
       on: '开启',
       off: '关闭',
+      toggleHelp: '点一下在开启/关闭之间切换；跟随全局的默认值仍可在设置里改。',
       stop: '立即停止协作',
       draining: '退出中',
       check: '只读自检',
@@ -87,6 +88,7 @@ window.__ModuleLoader__.load({
       inherit: 'Global',
       on: 'On',
       off: 'Off',
+      toggleHelp: 'Click to toggle on/off; the global default stays configurable in Settings.',
       stop: 'Stop collaboration now',
       draining: 'Draining',
       check: 'Read-only check',
@@ -470,40 +472,31 @@ window.__ModuleLoader__.load({
           }, [state, busy, error, sessionId])
           if (!sessionId || child) return null
           const current = state?.session === sessionId ? state : null
-          const label = current
-            ? t(
-                current.draining
-                  ? 'draining'
-                  : (running ? current.active : current.enabled)
-                    ? 'active'
-                    : 'inactive',
-              )
-            : '…'
-          const title = `Pilot: ${current?.pilot ? route(current.pilot) : t('session')}\nOperator: ${route(current?.operator)}\nReviewer: ${route(current?.reviewer)}`
+          const mode = current?.mode ?? 'inherit'
+          const globalOn = typeof current?.global === 'boolean' ? current.global : false
+          const on = current ? (mode === 'inherit' ? globalOn : mode === 'on') : false
+          const label = current ? (current.draining ? t('draining') : t(mode === 'inherit' ? 'inherit' : mode === 'on' ? 'on' : 'off')) : '…'
+          const nextMode = mode === 'inherit' ? (globalOn ? 'off' : 'on') : ((mode === 'on') === globalOn ? (globalOn ? 'off' : 'on') : 'inherit')
+          const title = `Pilot: ${current?.pilot ? route(current.pilot) : t('session')}\nOperator: ${route(current?.operator)}\nReviewer: ${route(current?.reviewer)}\n${t('inherit')}: ${globalOn ? t('on') : t('off')}`
           return h(
             'span',
             { className: 'duet-switch', title },
             h(
               'style',
               null,
-              `.duet-switch{display:inline-flex;align-items:center;gap:.25rem;font-size:.8rem;white-space:nowrap}.duet-switch :is(button,select){font:inherit;color:inherit;appearance:auto;background:var(--dsw-alias-bg-base);min-height:1.75rem;cursor:pointer;border:0}.duet-switch :focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}`,
+              `.duet-switch{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;white-space:nowrap}.duet-switch button{font:inherit;color:inherit;appearance:none;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2,currentColor);border-radius:.45rem;min-height:1.5rem;padding:0 .45rem;line-height:1.2;cursor:pointer}.duet-toggle{border-radius:999px!important;padding:.15rem .6rem!important;display:inline-flex;align-items:center;gap:.35rem}.duet-toggle::before{content:"";width:.55rem;height:.55rem;border-radius:50%;background:#9a9a9a;flex:none}.duet-toggle[aria-pressed=true]{border-color:var(--dsw-alias-state-business-primary)!important;color:var(--dsw-alias-state-business-primary)}.duet-toggle[aria-pressed=true]::before{background:var(--dsw-alias-state-business-primary)}.duet-switch button:disabled{opacity:.55;cursor:default}.duet-switch button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}`,
             ),
             h(
-              'label',
-              null,
-              'Duet · ',
-              label,
-              ' ',
-              h(
-                'select',
-                {
-                  name: 'duetMode',
-                  value: current?.mode ?? 'inherit',
-                  disabled: !current || busy || !source.writable,
-                  onChange: (e) => load('mode', e.target.value),
-                },
-                ['inherit', 'on', 'off'].map((k) => h('option', { key: k, value: k }, t(k))),
-              ),
+              'button',
+              {
+                type: 'button',
+                className: 'duet-toggle',
+                'aria-pressed': on ? 'true' : 'false',
+                disabled: !current || busy || !source.writable,
+                title: `${title}\n${t('toggleHelp')}`,
+                onClick: () => load('mode', nextMode),
+              },
+              `Duet · ${label}`,
             ),
             (current?.enabled || current?.draining) &&
               h(

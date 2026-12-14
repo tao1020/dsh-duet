@@ -23,6 +23,7 @@ export function dashboard(runtime, config, request) {
     return {
       session,
       mode: ledger.mode(session),
+      global: config.enabled.get(),
       enabled: runtime.enabled({ id: session }),
       draining: !!state?.draining && state.turn.active.size > 0,
       active: !!agent && running.has(agent),
