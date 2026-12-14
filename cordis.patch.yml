@@ -1,0 +1,4 @@
+- insert:
+    - id: dsh-duet
+      name: dsh-duet
+      config: {}
