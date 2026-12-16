@@ -484,19 +484,33 @@ window.__ModuleLoader__.load({
             h(
               'style',
               null,
-              `.duet-switch{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;white-space:nowrap}.duet-switch button{font:inherit;color:inherit;appearance:none;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2,currentColor);border-radius:.45rem;min-height:1.5rem;padding:0 .45rem;line-height:1.2;cursor:pointer}.duet-toggle{border-radius:999px!important;padding:.15rem .6rem!important;display:inline-flex;align-items:center;gap:.35rem}.duet-toggle::before{content:"";width:.55rem;height:.55rem;border-radius:50%;background:#9a9a9a;flex:none}.duet-toggle[aria-pressed=true]{border-color:var(--dsw-alias-state-business-primary)!important;color:var(--dsw-alias-state-business-primary)}.duet-toggle[aria-pressed=true]::before{background:var(--dsw-alias-state-business-primary)}.duet-switch button:disabled{opacity:.55;cursor:default}.duet-switch button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary);outline-offset:2px}`,
+              `.duet-switch{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;white-space:nowrap}.duet-switch button{font:inherit;color:inherit;appearance:none;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2,currentColor);border-radius:.45rem;min-height:1.5rem;padding:0 .45rem;line-height:1.2;cursor:pointer}.duet-toggle{display:inline-flex;align-items:center;justify-content:center;width:1.75rem;height:1.75rem;min-height:0;padding:0;box-sizing:border-box;color:var(--dsw-alias-label-secondary,#6b7280);background:transparent;transition:color .15s,border-color .15s,background-color .15s}.duet-toggle:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,#8881)}.duet-toggle svg{display:block;width:1.05rem;height:1.05rem}.duet-toggle[aria-pressed=true]{color:var(--dsw-alias-state-business-primary,#4c8bf5);border-color:var(--dsw-alias-state-business-primary,#4c8bf5);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4c8bf5) 10%,transparent)}.duet-switch button:disabled{opacity:.55;cursor:default}.duet-switch button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4c8bf5);outline-offset:2px}`,
             ),
             h(
               'button',
               {
                 type: 'button',
                 className: 'duet-toggle',
+                'aria-label': `Duet · ${label}`,
                 'aria-pressed': on ? 'true' : 'false',
                 disabled: !current || busy || !source.writable,
                 title: `${title}\n${t('toggleHelp')}`,
                 onClick: () => load('mode', nextMode),
               },
-              `Duet · ${label}`,
+              h(
+                'svg',
+                {
+                  viewBox: '2 2 32 32',
+                  fill: 'none',
+                  stroke: 'currentColor',
+                  strokeWidth: 2.2,
+                  strokeLinecap: 'round',
+                  'aria-hidden': true,
+                },
+                h('path', { d: 'M15 21H13a6 6 0 0 1 0-12h4a6 6 0 0 1 6 6' }),
+                h('path', { d: 'M21 15h2a6 6 0 0 1 0 12h-4a6 6 0 0 1-6-6' }),
+                h('path', { d: 'm15 21 6-6' }),
+              ),
             ),
             (current?.enabled || current?.draining) &&
               h(
