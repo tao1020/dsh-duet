@@ -4,110 +4,665 @@ const { createRequire } = require('node:module')
 const { join } = require('node:path')
 if (!process.versions.electron && process.env.DSH_NODE_EXECUTABLE) {
   const run = spawnSync(process.env.DSH_NODE_EXECUTABLE, [__filename], {
-    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' }, stdio: 'inherit', timeout: 15000,
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+    stdio: 'inherit',
+    timeout: 15000,
   })
   if (run.error) throw run.error
   process.exit(run.status ?? 1)
 }
 const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'))
+delete process.env.DSH_PROFILE_DIR
 const { Context } = host('@deepseek-ai/cordis')
 const { createScope, scopeTarget } = host('@deepseek-ai/dsh-scope')
-const { defineTool } = host('@deepseek-ai/dsh-tools')
-const duet = host(join(__dirname,'index.js'))
-const pilot = {provider:'first',model:'planner',reasoningEffort:'high'}
-const operator = {provider:'second',model:'flash'}
-const config = {enabled:true,pilot,operator}
+const { defineTool, assertObjectJsonSchema, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools')
+const duet = host(join(__dirname, 'index.js'))
+const pilot = { provider: 'first', model: 'planner', reasoningEffort: 'high' }
+const operator = { provider: 'second', model: 'flash' }
 const label = 'duet_delegate'
-const work = { task:'Read', acceptance:'Return exact text' }
+const review = 'duet_review'
+const takeover = 'duet_takeover'
+const why = { reason: 'Operator unavailable' }
+const work = {
+  goal: 'Read entry',
+  plan: 'Use read on index.js',
+  scope: ['READ_ONLY'],
+  constraints: 'No edits',
+  acceptance: 'Return exact text',
+  evidence: 'First line',
+}
+const submitted = { status: 'SUBMITTED', reason: 'Read entry', evidence: 'index.js:1 checked' }
+const complete = (structured) => ({ result: Promise.resolve({ stopReason: 'completed', output: [], structured }) })
+const text = (result) => result.content[0].text
+function unpack(result) {
+  assert.equal(result.isError, false, JSON.stringify(result).slice(0, 500))
+  return JSON.parse(text(result).split('\n')[1])
+}
+const verdict = (r, decision = 'ACCEPT') => ({
+  orderId: r.orderId,
+  decision,
+  quote: r.evidence.slice(0, 60),
+  assessment: 'Compared line and expected text',
+})
 
 async function test() {
   const c = new Context()
-  const provide = (key,value) => { c.provide(key); c.set(key,value) }
+  const provide = (key, value) => {
+    c.provide(key)
+    c.set(key, value)
+  }
   let offer
-  provide('systemPrompt',{ tools(fn){ offer=fn } })
-  provide('settings',{ configure(){ return () => {} } })
+  provide('systemPrompt', {
+    tools(fn) {
+      offer = fn
+    },
+  })
+  provide('settings', {
+    configure() {
+      return () => {}
+    },
+  })
+  let preset = 'auto'
+  provide('permissionPresets', { current: () => preset })
+  provide('jobs', {
+    get: (id, owner) => ({ owner }),
+    kill: () => 'requested',
+    wait: async () => ({ status: 'killed' }),
+  })
   let launch
-  provide('subagents',{ resolveMaxDepth:()=>1, startActivation:spec=>launch(spec) })
+  provide('subagents', { resolveMaxDepth: () => 1, startActivation: (spec) => launch(spec) })
   await c.plugin(host('@deepseek-ai/dsh-tools').default)
   await c.plugin(host('@deepseek-ai/dsh-tool-registry-native'))
   let runs = 0
-  const read = name => defineTool({name,description:'Inspection',parameters:{},host:'independent',
-    output:{schema:{type:'string'},render:(_,text)=>[{type:'text',text}]},
-    async execute(){ runs++; return 'checked' },
-  })
+  const read = (name) =>
+    defineTool({
+      name,
+      description: 'Inspection',
+      parameters: {},
+      host: 'independent',
+      output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
+      async execute() {
+        runs++
+        return 'checked'
+      },
+    })
   c.tools.register(read('read'))
   c.tools.register(read('subagent'))
-  function agent(id,depth=0) {
-    let route = depth ? operator : {provider:'before',model:'before'}
-    const a = {id,options:{},session:{header:{delegationDepth:depth}},model:{current:()=>route,select:r=>{route=r}}}
-    const scope = createScope(c,a)
-    a.ctx=scope.ctx
-    a.dispose=scope.dispose
-    a.status=status=>c.emit(scopeTarget(a),'agent/status',{agent:a,status})
-    a.step=()=>c.waterfall(scopeTarget(a),'agent/pre-step',{agent:a,modelSelection:route},async()=>true)
-    a.names=()=>offer({scope:a}).schemas.map(t=>t.name)
-    a.call=async (name,args={},signal=new AbortController().signal)=>{
-      const calls=[{type:'tool-call',id:'test',name,arguments:JSON.stringify(args)}]
-      const batch=await c.tools.execute({calls,signal,agent:a})
+  function agent(id, depth = 0) {
+    let route = depth ? operator : pilot
+    const a = {
+      id,
+      options: {},
+      session: { header: { delegationDepth: depth } },
+      model: {
+        current: () => route,
+        select: (r) => {
+          route = r
+        },
+      },
+    }
+    const scope = createScope(c, a)
+    a.ctx = scope.ctx
+    a.dispose = scope.dispose
+    a.status = (status) => c.emit(scopeTarget(a), 'agent/status', { agent: a, status })
+    a.end = () => c.emit(scopeTarget(a), 'session/event', a.session, { type: 'turn/end' })
+    a.notices = []
+    a.steer = (message) => a.notices.push(message)
+    a.stop = () =>
+      c.serial(scopeTarget(a), 'agent/turn-stopping', { agent: a, signal: new AbortController().signal })
+    a.step = () =>
+      c.waterfall(scopeTarget(a), 'agent/pre-step', { agent: a, modelSelection: route }, async () => true)
+    a.names = () => offer({ scope: a }).schemas.map((t) => t.name)
+    a.call = async (name, args = {}, signal = new AbortController().signal) => {
+      const calls = [{ type: 'tool-call', id: 'test', name, arguments: JSON.stringify(args) }]
+      const batch = await c.tools.execute({ calls, signal, agent: a })
       return batch.results[0].result
     }
     return a
   }
-  const a=agent('pilot'), other=agent('other',1)
-  const off=await c.plugin(duet,{})
-  a.status('running');assert.deepEqual(a.names(),['read','subagent']);a.status('idle')
+  const a = agent('pilot'),
+    other = agent('other', 1)
+  const off = await c.plugin(duet, {})
+  a.status('running')
+  assert.deepEqual(a.names(), ['read', 'subagent'])
+  a.status('idle')
   await off.dispose()
-  const invalid=await c.plugin(duet,{enabled:true,pilot})
-  a.status('running');await assert.rejects(a.step(),/select both/);a.status('idle')
+  const invalid = await c.plugin(duet, { enabled: true, pilot })
+  a.status('running')
+  assert.equal(await a.step(), true)
+  assert.deepEqual(a.names(), ['read', 'subagent'])
+  a.status('idle')
   await invalid.dispose()
-  const plugin=await c.plugin(duet,config)
-  a.status('running');other.status('running')
-  assert.deepEqual(a.model.current(),pilot)
-  assert.equal(await a.step(),true)
-  assert.deepEqual(a.names(),[label]);assert.deepEqual(other.names(),['read','subagent'])
-  c.tools.register(read('future'))
-  a.ctx.get('tools').register(read('local'))
-  for (const key of ['read','local','future','subagent']) await a.call(key)
-  assert.equal(runs,0)
-  console.log('PASS real DSH scope, model selection, registry, inherited and local execution guards')
-  let count=0
-  launch=async spec=>{
-    count++
-    assert.equal(spec.provider,'spawn');assert.equal(spec.maxDepth,1)
-    assert.deepEqual(spec.agentOptions,operator);assert.match(spec.prompt[0].text,/Return exact text/)
-    const child=agent(spec.childId,1)
-    child.status('running');assert.equal(await child.step(),true)
-    assert.deepEqual(child.names(),['read','future'])
-    const response=await child.call('read')
-    assert.equal(runs,1);child.status('idle');await child.dispose()
-    return {result:Promise.resolve({stopReason:'completed',output:response.content})}
+  let enabled = true
+  const plugin = await c.plugin({
+    inject: duet.inject,
+    apply(ctx) {
+      duet.apply(ctx, {
+        enabled: { get: () => enabled },
+        pilot: { get: () => pilot },
+        operator: { get: () => operator },
+      })
+    },
+  })
+  for (const event of ['app-boot/config-reload', 'settings/document-updated', null]) {
+    a.status('running')
+    assert.ok(a.names().includes(label))
+    enabled = false
+    if (event) {
+      c.emit(event, 'dsh-duet', 2)
+      assert.deepEqual(a.names(), ['read', 'subagent'])
+    }
+    await a.step()
+    assert.deepEqual(a.names(), ['read', 'subagent'])
+    const fresh = agent('fresh')
+    fresh.status('running')
+    assert.deepEqual(fresh.names(), ['read', 'subagent'])
+    await fresh.dispose()
+    a.status('idle')
+    a.status('running')
+    assert.deepEqual(a.names(), ['read', 'subagent'])
+    a.status('idle')
+    enabled = true
   }
-  const result=await a.call(label,work)
-  assert.match(JSON.stringify(result),/completed: checked/)
-  assert.equal(count,1)
-  console.log('PASS real tool dispatch → simulated launch → scoped read → report')
-  let failures=0
-  launch=async()=>{ failures++;throw Error('Operator unavailable') }
-  await a.call(label,{task:'missing criteria'})
-  assert.equal(failures,0)
-  const failed=await a.call(label,work)
-  assert.match(JSON.stringify(failed),/Operator unavailable/)
-  assert.equal(failures,1);assert.deepEqual(a.model.current(),pilot)
-  launch=async()=>({result:Promise.resolve({stopReason:'error',output:[]})})
-  assert.match(JSON.stringify(await a.call(label,work)),/no evidence/)
-  console.log('PASS missing model, missing criteria, unavailable Operator without fallback and empty output')
-  const started=Promise.withResolvers(), ended=Promise.withResolvers()
-  let stops=0
-  launch=async()=>({ get result(){started.resolve();return ended.promise},async dispose(){stops++;ended.resolve({stopReason:'aborted',output:[]})} })
-  const controller=new AbortController()
-  const pending=a.call(label,work,controller.signal)
-  await Promise.race([started.promise,pending.then(r=>{throw Error(JSON.stringify(r))})]);controller.abort();await pending
-  assert.equal(stops,1)
-  a.model.select(operator);await assert.rejects(a.step(),/model changed/)
-  a.status('idle');assert.ok(a.names().includes('read'));assert.ok(!a.names().includes(label))
-  a.status('running');await plugin.dispose();assert.ok(!a.names().includes(label));await a.call('read');assert.equal(runs,2)
-  await a.dispose();await other.dispose()
+  console.log('PASS live disable, reload, missed notification, fresh and reused sessions')
+  a.status('running')
+  other.status('running')
+  assert.deepEqual(a.model.current(), pilot)
+  assert.equal(await a.step(), true)
+  const strict = ['read', label, review, takeover, 'duet_verify', 'duet_revise', 'duet_evidence']
+  assert.deepEqual(a.names(), strict)
+  assert.deepEqual(other.names(), ['read', 'subagent'])
+  c.tools.register(read('future'))
+  const removeLocal = a.ctx.get('tools').register(read('local'))
+  for (const key of ['local', 'future', 'subagent']) assert.ok((await a.call(key)).isError)
+  for (let i = 0; i < 5; i++) assert.equal((await a.call('read')).isError, false)
+  assert.ok((await a.call('read')).isError)
+  assert.equal(runs, 5)
+  runs = 0
+  a.end()
+  assert.equal(runs, 0)
+  console.log('PASS real DSH scope, model selection, registry, inherited and local execution guards')
+  let count = 0
+  for (const key of Object.keys(work)) {
+    const incomplete = { ...work }
+    delete incomplete[key]
+    assert.ok((await a.call(label, incomplete)).isError)
+    assert.ok((await a.call(label, { ...work, [key]: key === 'scope' ? [] : '  ' })).isError)
+  }
+  for (const scope of [['../secret'], ['/tmp/file'], ['READ_ONLY', 'a'], ['*']])
+    assert.ok((await a.call(label, { ...work, scope })).isError)
+  assert.ok((await a.call(label, { ...work, browser: ['chrome_send_message'] })).isError)
+  assert.ok((await a.call(label, { ...work, goal: 'a'.repeat(12000) })).isError)
+  assert.equal(a.notices.length, 0)
+  await a.stop()
+  assert.equal(a.notices.length, 0)
+  console.log('PASS six required fields, empty values, invalid scopes, oversized and unauthorized orders')
+  launch = async (spec) => {
+    count++
+    assert.equal(spec.provider, 'spawn')
+    assert.equal(spec.maxDepth, 1)
+    assert.equal(spec.delivery, 'caller')
+    assert.equal(spec.prompt.length, 1)
+    assertObjectJsonSchema(spec.outputSchema)
+    assert.deepEqual(validateJsonSchemaValue(spec.outputSchema, submitted), [])
+    assert.ok(validateJsonSchemaValue(spec.outputSchema, { ...submitted, status: 'ACCEPT' }).length)
+    assert.deepEqual(spec.agentOptions, operator)
+    assert.match(spec.prompt[0].text, /Return exact text/)
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    assert.equal(await child.step(), true)
+    assert.deepEqual(child.names(), ['read'])
+    const response = await child.call('read')
+    assert.equal(runs, 1)
+    child.status('idle')
+    await child.dispose()
+    return complete({ ...submitted, evidence: `index.js:1 ${text(response)}` })
+  }
+  const result = unpack(await a.call(label, work))
+  assert.ok((await a.call(takeover, why)).isError)
+  assert.equal(result.status, 'SUBMITTED', JSON.stringify(result))
+  assert.ok((await a.call(label, work)).isError)
+  for (const bad of [{ decision: 'DONE' }, { orderId: 'wrong' }, { quote: 'made up' }, { assessment: ' ' }]) {
+    assert.ok((await a.call(review, { ...verdict(result), ...bad })).isError)
+  }
+  const neighbor = agent('neighbor')
+  neighbor.status('running')
+  assert.ok((await neighbor.call(review, verdict(result))).isError)
+  neighbor.status('idle')
+  await neighbor.dispose()
+  await a.stop()
+  assert.equal(a.notices.length, 1)
+  assert.match(a.notices[0].content[0].text, /duet_review/)
+  assert.equal(await a.step(), true)
+  assert.match(text(await a.call(review, verdict(result))), /^ACCEPT/)
+  assert.ok((await a.call(review, verdict(result))).isError)
+  await a.stop()
+  assert.equal(a.notices.length, 1)
+  assert.equal(count, 1)
+  console.log('PASS schema, real registry dispatch, mandatory review, stale/foreign decisions and evidence checks')
+  let failures = 0
+  launch = async () => {
+    failures++
+    throw Error('Operator unavailable')
+  }
+  const failed = unpack(await a.call(label, work))
+  assert.match(failed.reason, /Operator unavailable/)
+  assert.equal(failures, 1)
+  assert.deepEqual(a.model.current(), pilot)
+  async function reject(r, decision = 'INVESTIGATE') {
+    assert.equal(r.status, 'BLOCKED')
+    assert.ok((await a.call(review, verdict(r))).isError)
+    assert.match(text(await a.call(review, verdict(r, decision))), /not accepted/)
+  }
+  await reject(failed, 'REDESIGN')
+  assert.ok((await a.call(label, work)).isError)
+  assert.ok((await a.call(takeover, { reason: ' ' })).isError)
+  const veto = c.on('tools/post-execute', (exec, res, next) => {
+    if (exec.name === takeover) throw Error('Denied')
+    return next()
+  })
+  assert.ok((await a.call(takeover, why)).isError)
+  veto()
+  assert.ok((await a.call('local')).isError)
+  removeLocal()
+  assert.deepEqual(a.names(), strict)
+  assert.match(text(await a.call(takeover, why)), /Pilot takeover/)
+  assert.equal(await a.step(), true)
+  assert.ok(a.names().includes('read'))
+  assert.ok(!a.names().includes('subagent'))
+  assert.equal(text(await a.call('read')), 'checked')
+  assert.equal(a.model.current().model, pilot.model)
+  other.end()
+  assert.ok(a.names().includes('read'))
+  a.end()
+  assert.deepEqual(a.names(), strict)
+  console.log('PASS takeover after failure, review gate, host veto and queued turn reset')
+  for (const [start, end] of [
+    ['danger-full-access', 'danger-full-access'],
+    ['danger-full-access', 'auto'],
+    ['auto', 'auto'],
+  ]) {
+    preset = start
+    let request
+    launch = async (spec) => {
+      request = spec
+      return complete({ ...submitted, status: 'BLOCKED', reason: 'approval required' })
+    }
+    const r = unpack(await a.call(label, work))
+    preset = end
+    assert.equal(request.parent, a)
+    assert.deepEqual(request.agentOptions, operator)
+    assert.equal(request.prompt[0].text.includes('inherited Full Access'), start === 'danger-full-access')
+    const reply = text(await a.call(review, verdict(r, 'INVESTIGATE')))
+    assert.equal(reply.includes('Full Access'), end === 'danger-full-access')
+    a.end()
+  }
+  for (let i = 0; i < 2; i++) await reject(unpack(await a.call(label, { ...work, taskKey: 'fix' })), 'REWORK')
+  assert.ok((await a.call(label, { ...work, taskKey: 'fix' })).isError)
+  await reject(unpack(await a.call(label, { ...work, taskKey: 'unrelated' })))
+  assert.match(text(await a.call(takeover, why)), /Pilot takeover/)
+  a.status('idle')
+  a.status('running')
+  assert.deepEqual(a.names(), strict)
+  console.log('PASS inherited Full Access guidance, downgrade and repeated rework')
+  for (const data of [
+    undefined,
+    submitted,
+    { ...submitted, status: 'ACCEPT' },
+    { ...submitted, evidence: '  ' },
+    { ...submitted, reason: 'infeasible', status: 'BLOCKED' },
+    { ...submitted, evidence: 'x'.repeat(9000) },
+  ]) {
+    launch = async () => complete(data)
+    const r = unpack(await a.call(label, work))
+    assert.ok(r.evidence.length <= 8000)
+    await reject(r, 'REWORK')
+    a.end()
+  }
+  for (const stopReason of ['error', 'refusal', 'aborted', 'max-tokens', 'unknown']) {
+    launch = async () => ({ result: Promise.resolve({ stopReason, structured: submitted }) })
+    await reject(unpack(await a.call(label, work)))
+    a.end()
+  }
+  console.log('PASS BLOCKED, unsupported claims, partial reports and no automatic retries')
+  for (const name of ['workflow', 'send_message', 'ask_user_question', 'plugin_manager', 'subagent_fork'])
+    c.tools.register(read(name))
+  const actions = []
+  c.tools.register(
+    defineTool({
+      name: 'edit',
+      description: 'test',
+      parameters: { file_path: { type: 'string', required: true } },
+      host: 'independent',
+      output: { schema: { type: 'string' }, render: (_, value) => [{ type: 'text', text: value }] },
+      async execute(args) {
+        actions.push(args.file_path)
+        return 'ok'
+      },
+    }),
+  )
+  c.tools.register(
+    defineTool({
+      name: 'bash',
+      description: 'test',
+      parameters: { command: { type: 'string', required: true } },
+      host: 'independent',
+      output: {
+        schema: {
+          type: 'object',
+          additionalProperties: false,
+          properties: {
+            kind: { type: 'string', required: true },
+            exitCode: { type: 'integer' },
+            timedOut: { type: 'boolean' },
+            jobId: { type: 'string' },
+          },
+        },
+        render: () => [{ type: 'text', text: 'ok' }],
+      },
+      async execute({ command }) {
+        actions.push(command)
+        if (command === 'slow') return { kind: 'promoted', jobId: 'job123' }
+        return { kind: 'foreground', exitCode: command === 'fail' ? 1 : 0, timedOut: command === 'timeout' }
+      },
+    }),
+  )
+  const order = { ...work, scope: ['target.js'] }
+  for (const [name, args] of [
+    ['subagent'],
+    ['workflow'],
+    ['send_message'],
+    ['ask_user_question'],
+    ['plugin_manager'],
+    ['subagent_fork'],
+    ['late'],
+    ['edit', { file_path: 'other.js' }],
+    ['bash', { command: 'git push' }],
+  ]) {
+    launch = async (spec) => {
+      const child = agent(spec.childId, 1)
+      child.status('running')
+      child.ctx.get('tools').register(read('late'))
+      assert.ok((await child.call(name, args)).isError)
+      assert.ok((await child.call('read')).isError)
+      child.status('idle')
+      await child.dispose()
+      return complete(submitted)
+    }
+    const r = unpack(await a.call(label, order))
+    assert.match(r.reason, new RegExp(name))
+    await reject(r)
+  }
+  assert.deepEqual(actions, [])
+  assert.equal(runs, 2)
+  launch = async (spec) => {
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    await child.call('edit', { file_path: 'target.js' })
+    await child.call('bash', { command: 'check' })
+    child.status('idle')
+    await child.dispose()
+    return complete(submitted)
+  }
+  const valid = unpack(await a.call(label, order))
+  assert.equal(valid.status, 'SUBMITTED')
+  assert.deepEqual(actions, ['target.js', 'check'])
+  await a.call(review, verdict(valid))
+  launch = async (spec) => {
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    await child.call('bash', { command: 'fail' })
+    await child.call('bash', { command: 'check' })
+    child.status('idle')
+    await child.dispose()
+    return complete(submitted)
+  }
+  const exit = unpack(await a.call(label, order))
+  assert.match(exit.reason, /exit code: 1/)
+  await reject(exit)
+  assert.deepEqual(actions, ['target.js', 'check', 'fail'])
+  for (const command of ['slow', 'timeout']) {
+    launch = async (spec) => {
+      const child = agent(spec.childId, 1)
+      child.status('running')
+      await child.call('bash', { command })
+      child.status('idle')
+      await child.dispose()
+      return complete(submitted)
+    }
+    const stalled = unpack(await a.call(label, order))
+    assert.match(stalled.reason, command === 'slow' ? /job123/ : /timed out/)
+    await reject(stalled)
+  }
+  console.log(
+    'PASS allowed paths and commands, denied delegation, user contact, unexpected tools and post-failure execution',
+  )
+  c.tools.register(
+    defineTool({
+      name: 'chrome_screenshot',
+      description: 'test',
+      parameters: {},
+      host: 'independent',
+      output: {
+        schema: { type: 'string' },
+        render: () => [
+          {
+            type: 'image',
+            attachment: {
+              attachmentId: 'sha256:' + '1'.repeat(64),
+              mediaType: 'image/png',
+              bytes: 128,
+              width: 2,
+              height: 2,
+            },
+          },
+        ],
+      },
+      async execute() {
+        return 'shot'
+      },
+    }),
+  )
+  launch = async (spec) => {
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    await child.call('chrome_screenshot')
+    child.status('idle')
+    await child.dispose()
+    return complete(submitted)
+  }
+  for (const images of [false, true]) {
+    const shot = await a.call(label, { ...work, images, browser: ['chrome_screenshot'] })
+    const r = unpack(shot)
+    assert.equal(r.status, 'SUBMITTED', JSON.stringify(r))
+    assert.equal(shot.content.length, images ? 2 : 1)
+    const off = c.on('tools/post-execute', (exec, res, next) => {
+      if (exec.name === review) throw Error('policy denied verdict')
+      return next()
+    })
+    assert.ok((await a.call(review, verdict(r))).isError)
+    off()
+    assert.ok((await a.call(label, work)).isError)
+    assert.match(text(await a.call(review, verdict(r))), /^ACCEPT/)
+  }
+  console.log('PASS requested images only and authoritative host veto of acceptance')
+  a.end()
+  let live = 0,
+    peak = 0
+  const barrier = Promise.withResolvers()
+  launch = async (spec) => {
+    live++
+    peak = Math.max(peak, live)
+    if (live === 5) barrier.resolve()
+    await barrier.promise
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    await child.call('read')
+    child.status('idle')
+    await child.dispose()
+    live--
+    return complete(submitted)
+  }
+  const calls = Array.from({ length: 6 }, (_, i) => ({
+    type: 'tool-call',
+    id: `call-${i}`,
+    name: label,
+    arguments: JSON.stringify({ ...work, taskKey: `task${i}` }),
+  }))
+  const batch = await c.tools.execute({ calls, agent: a, signal: new AbortController().signal })
+  assert.equal(peak, 5)
+  assert.equal(batch.results.filter((r) => r.result.isError).length, 1)
+  for (const r of batch.results.filter((r) => !r.result.isError))
+    assert.match(text(await a.call(review, verdict(unpack(r.result)))), /^ACCEPT/)
+  console.log('PASS native six-call batch, five simultaneous mock activations and five independent verdicts')
+  a.end()
+  const prompts = []
+  launch = async (spec) => {
+    prompts.push(spec.prompt[0].text)
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    if (prompts.length > 1) assert.ok(!child.names().includes('bash'))
+    await child.call('read')
+    child.status('idle')
+    await child.dispose()
+    return complete({
+      ...submitted,
+      ...(prompts.length > 1 ? { finding: 'CLEAR' } : {}),
+      evidence: prompts.length === 1 ? 'execution-marker' : 'independent findings',
+    })
+  }
+  const high = unpack(await a.call(label, { ...work, risk: 'high' }))
+  assert.equal(prompts.length, 3)
+  assert.ok(!prompts[1].includes('execution-marker'))
+  assert.ok(prompts[2].includes('execution-marker'))
+  assert.equal(high.degraded, false)
+  assert.ok((await a.call(review, verdict(high))).isError)
+  assert.equal((await a.call('duet_verify', { orderId: high.orderId })).isError, false)
+  assert.ok((await a.call('edit', { file_path: 'target.js' })).isError)
+  assert.equal((await a.call('read')).isError, false)
+  assert.match(text(await a.call(review, verdict(high))), /^ACCEPT/)
+  console.log('PASS blind Reviewer, compare, read-only verification and mandatory Pilot check')
+  const clear = launch
+  launch = async (spec) => {
+    const result = await clear(spec)
+    return complete({ ...submitted, ...(spec.outputSchema.properties.finding ? { finding: 'MAJOR' } : {}) })
+  }
+  const major = unpack(await a.call(label, { ...work, risk: 'high' }))
+  await a.call('duet_verify', { orderId: major.orderId })
+  await a.call('read')
+  assert.ok((await a.call(review, verdict(major))).isError)
+  assert.match(text(await a.call(review, verdict(major, 'REWORK'))), /not accepted/)
+  console.log('PASS unresolved major finding cannot pass after a successful read')
+  a.end()
+  launch = async (spec) => {
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    await child.call('bash', { command: 'check' })
+    child.status('idle')
+    await child.dispose()
+    return complete(submitted)
+  }
+  const dependsOn = []
+  for (const file of ['one.js', 'two.js']) {
+    const r = unpack(await a.call(label, { ...work, scope: [file] }))
+    dependsOn.push(r.orderId)
+    assert.match(text(await a.call(review, verdict(r))), /^ACCEPT/)
+  }
+  await a.stop()
+  assert.match(a.notices.at(-1).content[0].text, /integration not verified/)
+  const integrated = unpack(await a.call(label, { ...work, integration: true, dependsOn }))
+  assert.ok((await a.call(review, verdict(integrated))).isError)
+  await a.call('duet_verify', { orderId: integrated.orderId })
+  await a.call('read')
+  assert.match(text(await a.call(review, verdict(integrated))), /^ACCEPT/)
+  console.log('PASS integration reminder, dependency check and independent acceptance')
+  a.end()
+  launch = async (spec) => {
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    await child.call('read')
+    child.status('idle')
+    await child.dispose()
+    return complete({ ...submitted, evidence: 'x'.repeat(2000) })
+  }
+  const short = unpack(await a.call(label, work))
+  assert.equal(short.evidence.length, 1600)
+  assert.equal(short.moreEvidence, true)
+  const full = await a.call('duet_evidence', { orderId: short.orderId })
+  assert.equal(JSON.parse(text(full)).evidence.length, 2000)
+  await a.call(review, verdict(short))
+  const missing = unpack(await a.call(label, { ...work, requiredTools: ['missing'] }))
+  assert.match(missing.reason, /missing/)
+  await reject(missing)
+  console.log('PASS on-demand evidence and missing tool preflight')
+  runs = 2
+  a.end()
+  for (const disable of [false, true]) {
+    const started = Promise.withResolvers(),
+      ended = Promise.withResolvers()
+    let stops = 0
+    launch = async () => ({
+      get result() {
+        started.resolve()
+        return ended.promise
+      },
+      async dispose() {
+        stops++
+        ended.resolve({ stopReason: 'aborted', output: [] })
+      },
+    })
+    const controller = new AbortController()
+    const pending = a.call(label, { ...work, taskKey: 'slow' }, controller.signal)
+    await Promise.race([
+      started.promise,
+      pending.then((r) => {
+        throw Error(JSON.stringify(r))
+      }),
+    ])
+    assert.ok((await a.call(takeover, why)).isError)
+    assert.ok((await a.call(label, { ...work, taskKey: 'slow' })).isError)
+    if (disable) {
+      enabled = false
+      c.emit('settings/document-updated', 'dsh-duet', 3)
+      assert.equal(stops, 0)
+      ended.resolve({ stopReason: 'completed', structured: submitted })
+    } else controller.abort()
+    await pending
+    assert.equal(stops, disable ? 0 : 1)
+    assert.equal(a.names().includes(label), !disable)
+    a.status('idle')
+    enabled = true
+    a.status('running')
+  }
+  launch = async () => complete(undefined)
+  await a.call(label, work)
+  await a.stop()
+  await a.stop()
+  await assert.rejects(a.step(), /skipped review/)
+  a.status('idle')
+  a.status('running')
+  a.model.select(operator)
+  assert.equal(await a.step(), true)
+  assert.deepEqual(a.model.current(), operator)
+  a.status('idle')
+  assert.ok(a.names().includes('read'))
+  assert.ok(!a.names().includes(label))
+  a.status('running')
+  await plugin.dispose()
+  assert.ok(!a.names().includes(label))
+  await a.call('read')
+  assert.equal(runs, 3)
+  await a.dispose()
+  await other.dispose()
   console.log('PASS abort, model drift, idle restoration and plugin disposal')
 }
-const timeout=setTimeout(()=>{console.error('Verification stalled');process.exit(1)},10000)
-test().catch(e=>{console.error(e.stack.slice(0,1400));process.exitCode=1}).finally(()=>clearTimeout(timeout))
+const timeout = setTimeout(() => {
+  console.error('Verification stalled')
+  process.exit(1)
+}, 10000)
+test()
+  .catch((e) => {
+    console.error(e.stack.slice(0, 1400))
+    process.exitCode = 1
+  })
+  .finally(() => clearTimeout(timeout))

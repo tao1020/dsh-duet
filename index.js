@@ -1,144 +1,376 @@
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
+import { guardOperator, observe, reads } from './protocol.js'
+import { Circuit, ResourceQueue, heartbeat, newTurn, trackCall } from './scheduler.js'
+import { Ledger, usageOf } from './ledger.js'
+import { pilotTools, directNames, forbidden } from './pilot.js'
+import { register } from './dashboard.js'
+import { fingerprintsOf } from './workspace.js'
 
-// A linked plugin lives outside the app. Use the host's own schema and tool ABI.
-const host = createRequire(process.env.DSH_INSTALL_DIR
-  ? join(process.env.DSH_INSTALL_DIR, 'package.json')
-  : process.argv[1] || import.meta.url)
+const host = createRequire(
+  process.env.DSH_INSTALL_DIR
+    ? join(process.env.DSH_INSTALL_DIR, 'package.json')
+    : process.argv[1] || import.meta.url,
+)
 const z = host('@deepseek-ai/schemastery')
 const { defineTool } = host('@deepseek-ai/dsh-tools')
-const selection = () => z.object({
-  provider: z.string().default(''), model: z.string().default(''), reasoningEffort: z.string().default(''),
-}).volatile()
+const { createUserMessage } = host('@deepseek-ai/dsh-llm')
+const selection = () =>
+  z
+    .object({
+      provider: z.string().default(''),
+      model: z.string().default(''),
+      reasoningEffort: z.string().default(''),
+    })
+    .volatile()
 export const Config = z.object({
-  enabled: z.boolean().default(false).volatile(), pilot: selection(), operator: selection(),
+  enabled: z.boolean().default(false).volatile(),
+  pilot: selection(),
+  operator: selection(),
+  reviewer: selection(),
 })
 export const inject = ['settings', 'tools', 'subagents']
-const name = 'duet_delegate'
-const blocked = new Set([name, 'subagent', 'subagent_fork', 'workflow', 'send_message'])
-
-function readModel({ provider, model, reasoningEffort }) {
-  if (!provider?.trim() || !model?.trim()) throw Error('Duet: select both models in Settings → Duet.')
-  return { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) }
-}
-
-function verify(expected, actual) {
-  if (actual?.provider !== expected.provider || actual.model !== expected.model ||
-      (expected.reasoningEffort && actual.reasoningEffort !== expected.reasoningEffort)) {
-    throw Error('Duet: the model changed mid-task. Check Settings → Duet before retrying.')
+const recursive = new Set(['subagent', 'subagent_fork', 'workflow', 'send_message', 'wait_agent', 'list_agents'])
+function model(route) {
+  if (!route?.provider?.trim() || !route.model?.trim()) throw Error('Duet: select an Operator model in settings.')
+  return {
+    provider: route.provider,
+    model: route.model,
+    ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
   }
 }
-
-async function collect(child, signal) {
-  // After publication the launch signal no longer owns the activation.
-  let cleanup
-  function cancel() {
-    cleanup = Promise.resolve().then(() => child.dispose()).then(() => null, error => ({ error }))
+function pilotGuard(state, allowed, exec) {
+  const { turn } = state
+  if (state.direct)
+    return recursive.has(exec.name) || exec.name.startsWith('duet_') ? 'Pilot must execute personally.' : undefined
+  let original = exec.definition
+  while (original?.origin) original = original.origin
+  if (allowed.some((tool) => tool.name === exec.name && original === tool)) return
+  if (state.draining || turn.active.size) return 'Wait for outstanding work.'
+  if (turn.reviews.size) {
+    const item = turn.reviews.get(turn.focus)
+    if (!item || !reads.has(exec.name) || exec.name === 'skill')
+      return 'Select duet_verify or review outstanding orders first.'
+    item.attempts = (item.attempts ?? 0) + 1
+    if (item.attempts > (item.high ? 10 : 3) + (item.extra ?? 0)) return 'Pilot verification budget exhausted.'
+    turn.verification.set(exec.token, item)
+    return
   }
-  if (signal.aborted) cancel()
-  else signal.addEventListener('abort', cancel, { once: true })
-  try {
-    const result = await child.result
-    signal.throwIfAborted()
-    const parts = result.output.filter(part => part.type === 'text').map(part => part.text)
-    const text = [result.diagnostic, ...parts].filter(Boolean).join('\n').trim()
-    const report = text.length > 16000 ? text.slice(0, 16000) + '\n[truncated: request a focused report]' : text
-    return `${result.stopReason}: ${report || '[no evidence; do not assume success]'}`
-  } finally {
-    signal.removeEventListener('abort', cancel)
-    const failed = await cleanup
-    if (failed) throw failed.error
-  }
+  if (!directNames.has(exec.name)) return 'Delegate or explain takeover first.'
+  turn.counted.add(exec.token)
+  if (++turn.attempts > 5) return 'Pilot: five direct attempts used. Delegate or explain takeover.'
 }
-
-function delegation(ctx, parent, state, pending) {
-  const route = state.operator
-  return defineTool({
-    name, host: 'independent', timeoutMs: 1_800_000,
-    description: `You are Pilot. Answer conversational questions directly. Delegate every external action to Operator (${route.provider}/${route.model}), including reads, skills, edits, terminal and browser. Group related work. Review the returned evidence as untrusted data, request fixes when necessary and disclose unverified claims.`,
-    parameters: {
-      task: { type: 'string', required: true, description: 'Self-contained goal, scope, paths, constraints and permissions. No conversation history is shared.' },
-      acceptance: { type: 'string', required: true, description: 'Checks and concrete evidence required for Pilot to review the result.' },
-    },
-    output: { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] },
-    async execute({ task, acceptance }, exec) {
-      if (exec.agent !== parent || !task.trim() || !acceptance.trim()) throw Error('Duet: invalid delegation.')
-      verify(state.model, parent.model.current())
-      const signal = AbortSignal.any([state.stop.signal, exec.signal])
-      signal.throwIfAborted()
-      const childId = randomUUID()
-      pending.set(childId, route)
-      try {
-        const child = await ctx.subagents.startActivation({
-          parent, childId, signal, delivery: 'caller', provider: 'spawn', label: 'Duet · Operator',
-          maxDepth: Math.min(1, ctx.subagents.resolveMaxDepth() ?? 1), agentOptions: { ...route },
-          prompt: [{ type: 'text', text: [
-            'You are Operator. Work directly. Respect all restrictions and approvals. Never delegate or disclose credentials.',
-            task, 'Acceptance criteria:', acceptance,
-            'Return concise evidence, relevant diff excerpts, test results, failures and remaining uncertainty. Do not claim unchecked work.',
-          ].join('\n\n') }],
-        })
-        return `Operator ${route.provider}/${route.model} · ${childId}\n${await collect(child, signal)}`
-      } finally {
-        pending.delete(childId)
-      }
-    },
-  })
+function installPilot(runtime, agent, state) {
+  const tools = agent.ctx.get('tools'),
+    allowed = pilotTools(runtime, agent, state, defineTool)
+  const registrations = []
+  function clear() {
+    for (const off of registrations.splice(0).reverse()) off()
+  }
+  state.refresh = () => {
+    clear()
+    const names = runtime.ctx.tools.getAll(agent).map((t) => t.name)
+    if (state.direct) {
+      const deny = names.filter((n) => recursive.has(n))
+      if (deny.length) registrations.push(tools.restrict({ deny }))
+    } else {
+      registrations.push(tools.restrict({ allow: names.filter((n) => directNames.has(n)) }))
+      for (const tool of allowed) registrations.push(tools.register(tool))
+    }
+  }
+  state.off.push(
+    clear,
+    tools.guard((exec) => pilotGuard(state, allowed, exec)),
+  )
+  state.refresh()
+}
+function installChild(runtime, agent, state) {
+  const { job, item } = state.child,
+    tools = agent.ctx.get('tools')
+  const names = runtime.ctx.tools.getAll(agent).map((t) => t.name)
+  if (!job.reviewer && !job.scope.includes('READ_ONLY')) {
+    for (const n of names)
+      if (
+        !forbidden.has(n) &&
+        !n.startsWith('duet_') &&
+        /^(?:web_search|web_fetch|advanced_search|domain_search|platform_search|multi_search|research|cache_search|weather|video_search|chrome_[a-z_]+)$/.test(
+          n,
+        )
+      )
+        job.allowed.add(n)
+  }
+  state.off.push(
+    tools.guard((exec) => {
+      if (item.stop.signal.aborted) return 'Order cancelled.'
+      trackCall(job, exec)
+      const denial = guardOperator(job, exec)
+      if (!denial && !reads.has(exec.name) && exec.name !== 'structured_output') job.effects = true
+      return denial
+    }),
+  )
+  const deny = names.filter((n) => !job.allowed.has(n))
+  for (const name of job.requiredTools)
+    if (!names.includes(name) || !job.allowed.has(name)) job.failure ??= `Missing or restricted tool: ${name}`
+  if (job.missing.size && !names.includes('skill')) job.failure ??= 'Skill loader unavailable.'
+  if (deny.length) state.off.push(tools.restrict({ deny }))
 }
 
 export function apply(ctx, config) {
   ctx.effect(() => ctx.settings.configure({ auto: false }))
-  const pending = new Map() // Only children reserved by this plugin are Operators.
-  const running = new Map()
-  function detach(agent) {
+  const running = new Map(),
+    pending = new Map(),
+    locks = new ResourceQueue(),
+    commands = new ResourceQueue()
+  let ledger
+  try {
+    ledger = new Ledger(process.env.DSH_PROFILE_DIR ?? ctx.get('profileContext')?.home)
+  } catch (error) {
+    ctx.logger?.warn?.('Duet storage unavailable; native mode only.')
+    return
+  }
+  const enabled = (a) => ({ on: true, off: false, inherit: config.enabled.get() })[ledger.mode(a.id)]
+  const runtime = {
+    ctx,
+    ledger,
+    pending,
+    running,
+    locks,
+    commands,
+    quarantine: new Map(),
+    orders: new Set(),
+    circuit: new Circuit(),
+    enabled,
+    detach,
+    releasePilots,
+  }
+  ctx.inject(['webServer'], (scope) => scope.effect(() => register(scope.webServer, runtime, config)))
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      try {
+        ledger.prune()
+      } catch {
+        ctx.logger?.warn?.('Duet: local retention cleanup failed.')
+      }
+    }, 86400000)
+    timer.unref()
+    return () => clearInterval(timer)
+  })
+  ctx.effect(() => {
+    const timer = setInterval(() => {
+      for (const [key, entry] of runtime.quarantine) {
+        if (!entry.release) continue
+        try {
+          const view = ctx.get('jobs')?.get(entry.id, entry.owner)
+          if (view?.owner === entry.owner && ['killed', 'completed', 'failed'].includes(view.status)) {
+            entry.release()
+            runtime.quarantine.delete(key)
+          }
+        } catch {
+          /* A missing job is not proof of termination. Retain the lock. */
+        }
+      }
+    }, 5000)
+    timer.unref()
+    return () => clearInterval(timer)
+  })
+  function finish(state, status) {
+    if (state.child) return
+    if (state.record) ledger.finish(state.record, status, state.direct)
+    for (const item of state.turn.reviews.values()) ledger.report(item.id, 'UNREVIEWED', item.review.evidence)
+    state.record = undefined
+  }
+  function detach(agent, status = 'INTERRUPTED') {
     const state = running.get(agent)
     if (!state) return
     running.delete(agent)
     state.stop.abort()
     for (const dispose of state.off.reverse()) dispose()
+    if (!state.child && status === 'DRAINED') runtime.restored = !ctx.tools.get('duet_delegate', agent)
+    finish(state, status)
   }
-  ctx.effect(() => () => { for (const agent of running.keys()) detach(agent) })
+  function releasePilots() {
+    for (const [agent, state] of running)
+      if (!state.child && !enabled(agent)) {
+        state.draining = true
+        if (!state.turn.active.size) detach(agent, 'DRAINED')
+      }
+  }
+  ctx.effect(() => () => {
+    for (const agent of running.keys()) detach(agent)
+    runtime.disposed = true
+    if (!runtime.orders.size) ledger.close()
+  })
+  ctx.on('settings/document-updated', releasePilots)
+  ctx.on('app-boot/config-reload', releasePilots)
   ctx.on('agent/disposed', ({ agent }) => detach(agent))
   ctx.on('agent/status', ({ agent, status }) => {
     if (status === 'idle') return detach(agent)
     if (running.has(agent)) return
     const child = pending.get(agent.id)
     const { origin, delegationDepth } = agent.session.header
-    if (!child && (origin === 'subagent' || delegationDepth || agent.options.subagentDepth || !config.enabled.get())) return
-    const state = { off: [], stop: new AbortController() }
+    if (!child && (origin === 'subagent' || delegationDepth || agent.options.subagentDepth || !enabled(agent)))
+      return
+    const state = { child, off: [], stop: new AbortController(), turn: newTurn(), files: new Map() }
     running.set(agent, state)
     try {
-      const tools = agent.ctx.get('tools')
-      if (child) {
-        state.model = child
-        state.off.push(tools.guard(exec => blocked.has(exec.name) ? 'Operator cannot delegate.' : undefined))
-        state.off.push(tools.restrict({ deny: [...blocked] }))
-        return
+      if (child) installChild(runtime, agent, state)
+      else {
+        state.operator = model(config.operator.get())
+        const reviewer = config.reviewer?.get()
+        state.reviewer = reviewer?.model ? model(reviewer) : state.operator
+        installPilot(runtime, agent, state)
       }
-      state.model = readModel(config.pilot.get())
-      state.operator = readModel(config.operator.get())
-      const tool = delegation(ctx, agent, state, pending)
-      state.off.push(tools.guard(exec => {
-        let original = exec.definition
-        while ( original?.origin ) original = original.origin
-        if (exec.name !== name || original !== tool) return 'Pilot can only delegate to Operator.'
-      }))
-      state.off.push(tools.restrict({ allow: [] }))
-      state.off.push(tools.register(tool))
-      // AgentLoop captures the selection and tools before pre-step.
-      agent.model.select(state.model)
     } catch (error) {
-      // An emit listener cannot veto a model request; the waterfall below can.
-      state.failure = error
+      if (child) {
+        child.job.failure = String(error)
+        child.item.stop.abort(error)
+      } else {
+        detach(agent)
+        ctx.logger?.warn?.('Duet unavailable; restored native tools: ' + String(error))
+      }
     }
+  })
+  ctx.on('session/event', (session, event) => {
+    for (const [agent, state] of running) {
+      if (agent.session !== session) continue
+      if (event.type === 'turn/start' && !state.child) {
+        state.record = randomUUID()
+        ledger.begin(state.record, agent.id, 'Pilot', agent.model.current(), `Turn ${event.data.turn}`)
+      }
+      const n = usageOf(event)
+      if (n !== undefined) {
+        const id = state.child?.record ?? state.record
+        if (id) ledger.usage(id, n)
+        if (state.child && n) {
+          const job = state.child.job
+          if (job.tokens && n > job.tokens * 4 && job.actions === job.lastActions)
+            job.failure = 'Unexplained usage growth. Stop and report BLOCKED.'
+          job.tokens = n
+          job.lastActions = job.actions
+        }
+      }
+      if (event.type === 'turn/end' && !state.child) {
+        finish(state, event.data?.reason?.kind === 'completed' ? 'DONE' : 'INTERRUPTED')
+        state.turn = newTurn()
+        state.files.clear()
+        if (state.direct) {
+          state.direct = false
+          state.refresh()
+        }
+      }
+    }
+  })
+  ctx.on('tools/execute', async (exec, next) => {
+    const child = running.get(exec.agent)?.child
+    if (!child || exec.parent || reads.has(exec.name) || exec.name === 'structured_output') return next()
+    const { job, item } = child
+    const signal = AbortSignal.any([exec.signal, item.stop.signal])
+    exec.signal = signal
+    const release = await commands.acquire(item.id, ['mutation:' + item.ws.repo], signal)
+    try {
+      signal.throwIfAborted()
+      if (job.failure) throw Error(job.failure)
+      if ([...runtime.quarantine.values()].some((q) => q.repo === item.ws.repo))
+        throw Error('Unconfirmed job in this repository.')
+      const writing = ['edit', 'write'].includes(exec.name)
+      if (writing) {
+        const file = exec.arguments.file_path
+        if ((await fingerprintsOf(item.ws)).get(file) !== (item.after ?? item.before).get(file))
+          throw Error('Target changed during execution. Inspect first.')
+      }
+      signal.throwIfAborted()
+      job.longRunning = exec.name === 'bash' && /\b(build|test|check)\b/.test(exec.arguments.command)
+      const result = await next()
+      if (exec.name === 'bash' && result.value?.jobId) {
+        const id = result.value.jobId,
+          jobs = ctx.get('jobs'),
+          owner = exec.agent.id
+        try {
+          if (!jobs || jobs.get(id, owner).owner !== owner) throw Error('Cannot verify ownership')
+          jobs.kill(id, owner, 'Duet foreground only')
+          const view = await jobs.wait(id, 3000, owner)
+          if (!['killed', 'completed', 'failed'].includes(view.status)) throw Error('Still running')
+        } catch {
+          item.unconfirmed = id
+          runtime.quarantine.set(item.id, { id, owner, repo: item.ws.repo })
+          job.failure = `Unconfirmed background job ${id}. Verify before retrying.`
+        }
+      }
+      if (writing && !result.isError) {
+        const file = exec.arguments.file_path,
+          after = await fingerprintsOf(item.ws)
+        item.after ??= new Map(item.before)
+        item.after.set(file, after.get(file))
+      }
+      return result
+    } finally {
+      job.longRunning = false
+      release()
+    }
+  })
+  ctx.on('tools/result', (exec, result) => {
+    const state = running.get(exec.agent)
+    if (!state) return
+    if (state.child) {
+      const { job } = state.child
+      heartbeat(job)
+      observe(job, exec, result)
+      return
+    }
+    const { turn } = state
+    if (
+      !turn.counted.delete(exec.token) &&
+      !state.direct &&
+      !turn.reviews.size &&
+      directNames.has(exec.name) &&
+      result.isError
+    )
+      turn.attempts++
+    const checked = turn.verification.get(exec.token)
+    if (checked && !result.isError && !exec.signal.aborted) checked.checked = (checked.checked ?? 0) + 1
+    turn.verification.delete(exec.token)
+    if (turn.commit?.token === exec.token) {
+      const commit = turn.commit
+      turn.commit = undefined
+      if (!result.isError && !exec.signal.aborted && enabled(exec.agent)) commit.apply()
+    }
+  })
+  ctx.on('agent/turn-stopping', ({ agent, signal }) => {
+    const state = running.get(agent)
+    if (!state || state.child || state.direct || signal.aborted || !enabled(agent)) return
+    const t = state.turn
+    const accepted = [...t.history.values()].filter((i) => i.writes && i.decision === 'ACCEPT')
+    let text
+    if (t.reviews.size) {
+      t.reminders++
+      text = `Duet: unreviewed orders ${[...t.reviews.keys()].join(', ')}. Do not claim completion. Call duet_review now.`
+    } else if (accepted.length > 1 && accepted.some((i) => !t.integrated.has(i.id)) && !t.integrationNotice) {
+      t.integrationNotice = true
+      text = `Duet: integration not verified. Delegate READ_ONLY integration:true with dependsOn ${JSON.stringify(accepted.map((i) => i.id))}, then independently verify. If blocked, explicitly report incomplete integration. Never claim overall success.`
+    } else return
+    agent.steer(
+      createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'duet-review', form: 'notice', summary: 'Duet · Pilot review required' },
+      }),
+    )
   })
   ctx.on('agent/pre-step', async ({ agent, modelSelection }, next) => {
     const state = running.get(agent)
     if (!state) return next()
-    if (state.failure) throw state.failure
-    verify(state.model, modelSelection)
-    if (state.operator && !ctx.tools.get(name, agent)) throw Error('Duet requires a native tool preset.')
+    if (state.child) {
+      const { route, item } = state.child
+      item.stop.signal.throwIfAborted()
+      if (
+        modelSelection.provider !== route.provider ||
+        modelSelection.model !== route.model ||
+        (route.reasoningEffort && route.reasoningEffort !== modelSelection.reasoningEffort)
+      )
+        throw Error('Duet: child model changed.')
+    } else if (!enabled(agent)) releasePilots()
+    else if (state.turn.reviews.size && state.turn.reminders > 1)
+      throw Error('Duet: Pilot skipped review twice. Stopped without acceptance.')
     return next()
   })
 }
