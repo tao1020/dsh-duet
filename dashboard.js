@@ -1,3 +1,4 @@
+import { policy } from './scheduler.js'
 export function dashboard(runtime, config, request) {
   const { ledger, running, locks, commands, ctx } = runtime
   const { action, session, mode, period, id } = request
@@ -31,11 +32,14 @@ export function dashboard(runtime, config, request) {
       global: config.enabled.get(),
       enabled: runtime.enabled({ id: session }),
       draining: !!state?.draining && state.turn.active.size > 0,
-      active: !!agent && running.has(agent),
+      active: !!agent && running.has(agent) && !state.paused,
+      primary: state?.operator ?? runtime.primary?.(),
+      fixed: config.pilot?.get(),
       pilot: agent?.model.current() ?? config.pilot?.get(),
       ...routes,
     }
   }
+  if (action === 'policy') return policy(config, ctx?.subagents?.maxActiveSubagents)
   if (action === 'check')
     return {
       ...routes,
@@ -48,6 +52,7 @@ export function dashboard(runtime, config, request) {
         tools: ctx.tools.getAll(a).map((t) => t.name),
         direct: s.direct ?? false,
         attempts: s.turn.attempts,
+        policy: s.policy,
         active: s.turn.active.size,
         review: s.turn.reviews.size,
       })),
@@ -62,6 +67,7 @@ export function dashboard(runtime, config, request) {
   } else if (action === 'prune') ledger.prune(Date.now())
   else if (action !== 'summary') throw Error('Unknown request')
   const data = ledger.summary(period)
+  data.policy = policy(config, ctx?.subagents?.maxActiveSubagents)
   for (const row of data.history) if (row.ended === null) row.live = active.has(row.id)
   return data
 }

@@ -1,4 +1,5 @@
 import { DatabaseSync } from 'node:sqlite'
+import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
@@ -18,6 +19,42 @@ export function usageOf(event) {
   if (!u) return null
   const counts = [u.inputTokens, u.outputTokens, u.cacheReadTokens ?? 0, u.cacheWriteTokens ?? 0]
   return counts.every((x) => Number.isSafeInteger(x) && x >= 0) ? counts.reduce((a, b) => a + b, 0) : null
+}
+
+// Local calendar boundaries, including ISO weeks crossing a year boundary.
+export function timeline(rows, period, now = new Date()) {
+  const cursor = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()))
+  if (period === 'month') cursor.setUTCDate(1)
+  if (period === 'week') cursor.setUTCDate(cursor.getUTCDate() + 4 - (cursor.getUTCDay() || 7))
+  const buckets = new Map()
+  for (let i = 0; i < { day: 7, week: 8, month: 6 }[period]; i++) {
+    const year = cursor.getUTCFullYear()
+    const number = 1 + Math.floor((cursor - Date.UTC(year, 0, 1)) / 604800000)
+    const key =
+      period === 'week'
+        ? `${year}-W${String(number).padStart(2, '0')}`
+        : cursor.toISOString().slice(0, period === 'day' ? 10 : 7)
+    buckets.set(key, {
+      period: key,
+      Pilot: 0,
+      Operator: 0,
+      Reviewer: 0,
+      runs: 0,
+      missing: 0,
+      accepted: 0,
+      rework: 0,
+      takeovers: 0,
+    })
+    if (period === 'month') cursor.setUTCMonth(cursor.getUTCMonth() - 1)
+    else cursor.setUTCDate(cursor.getUTCDate() - (period === 'week' ? 7 : 1))
+  }
+  for (const r of rows) {
+    const b = buckets.get(r.period)
+    if (!b) continue
+    b[r.role] += r.tokens
+    for (const k of ['runs', 'missing', 'accepted', 'rework', 'takeovers']) b[k] += r[k]
+  }
+  return [...buckets.values()].reverse()
 }
 
 export class Ledger {
@@ -46,10 +83,25 @@ export class Ledger {
       .prepare(`INSERT INTO detail(id,session,started,role,model,status,goal) VALUES(?,?,?,?,?,'RUNNING',?)`)
       .run(id, session, now, role, `${route.provider}/${route.model}`, excerpt(goal, 200))
   }
+  // Keep the public order id on the current attempt so review still settles it.
+  switchRoute(id, route, reason) {
+    this.transaction(() => {
+      const attempt = randomUUID()
+      const previous = this.db
+        .prepare('UPDATE detail SET id=? WHERE id=? AND ended IS NULL RETURNING session,goal')
+        .get(attempt, id)
+      if (!previous) throw Error('Inactive Duet order.')
+      this.report(attempt, 'FAILOVER', reason)
+      this.settle(attempt, 'FAILOVER', false, Date.now())
+      this.begin(id, previous.session, 'Operator', route, previous.goal)
+    })
+  }
   usage(id, n) {
     if (n === undefined) return
     this.db
-      .prepare('UPDATE detail SET tokens=coalesce(tokens,0)+?,missing=max(missing,?) WHERE id=? AND ended IS NULL')
+      .prepare(
+        'UPDATE detail SET tokens=coalesce(tokens,0)+?,missing=max(missing,?) WHERE id=? AND ended IS NULL',
+      )
       .run(n ?? 0, Number(n === null), id)
   }
   report(id, status, evidence) {
@@ -58,34 +110,41 @@ export class Ledger {
       .run(status, excerpt(evidence, 1500), id)
   }
   finish(id, status, takeover = false, now = Date.now()) {
+    this.transaction(() => this.settle(id, status, takeover, now))
+  }
+  transaction(fn) {
     const db = this.db
     db.exec('BEGIN IMMEDIATE')
     try {
-      const r = db
-        .prepare('UPDATE detail SET ended=?,status=?,takeover=? WHERE id=? AND ended IS NULL RETURNING *')
-        .get(now, status, Number(takeover), id)
-      if (r)
-        db.prepare(
-          `INSERT INTO totals VALUES(date(?/1000,'unixepoch','localtime'),?,?,1,?,?,?,?,?,?)
-        ON CONFLICT(day,role,model) DO UPDATE SET runs=runs+1,accepted=accepted+excluded.accepted,
-        rework=rework+excluded.rework,takeovers=takeovers+excluded.takeovers,tokens=tokens+excluded.tokens,
-        missing=missing+excluded.missing,ms=ms+excluded.ms`,
-        ).run(
-          r.started,
-          r.role,
-          r.model,
-          Number(status === 'ACCEPT'),
-          Number(status === 'REWORK'),
-          r.takeover,
-          r.tokens ?? 0,
-          Number(r.missing || r.tokens === null),
-          Math.max(0, now - r.started),
-        )
+      fn()
       db.exec('COMMIT')
     } catch (e) {
       db.exec('ROLLBACK')
       throw e
     }
+  }
+  settle(id, status, takeover, now) {
+    const db = this.db
+    const r = db
+      .prepare('UPDATE detail SET ended=?,status=?,takeover=? WHERE id=? AND ended IS NULL RETURNING *')
+      .get(now, status, Number(takeover), id)
+    if (r)
+      db.prepare(
+        `INSERT INTO totals VALUES(date(?/1000,'unixepoch','localtime'),?,?,1,?,?,?,?,?,?)
+        ON CONFLICT(day,role,model) DO UPDATE SET runs=runs+1,accepted=accepted+excluded.accepted,
+        rework=rework+excluded.rework,takeovers=takeovers+excluded.takeovers,tokens=tokens+excluded.tokens,
+        missing=missing+excluded.missing,ms=ms+excluded.ms`,
+      ).run(
+        r.started,
+        r.role,
+        r.model,
+        Number(status === 'ACCEPT'),
+        Number(status === 'REWORK'),
+        r.takeover,
+        r.tokens ?? 0,
+        Number(r.missing || r.tokens === null),
+        Math.max(0, now - r.started),
+      )
   }
   prune(before = Date.now() - 30 * 86400000) {
     return this.db.prepare('DELETE FROM detail WHERE ended IS NOT NULL AND ended<=?').run(before).changes
@@ -113,7 +172,7 @@ export class Ledger {
       ORDER BY ended IS NULL DESC,started DESC LIMIT 200`,
       )
       .all()
-    return { totals, history }
+    return { totals, history, timeline: timeline(totals, period), period }
   }
   close() {
     this.db.close()

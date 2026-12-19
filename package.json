@@ -1,6 +1,6 @@
 {
   "name": "dsh-duet",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Duet: pair session models for decisions and execution, with compact evidence and per-session controls.",
   "type": "module",
   "private": true,
