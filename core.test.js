@@ -5,10 +5,58 @@ import { join, dirname, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { Circuit, ResourceQueue, invalidate, newTurn, reserve, trackCall, watch } from './scheduler.js'
-import { Ledger, excerpt, usageOf } from './ledger.js'
+import { Ledger, excerpt, usageOf, timeline } from './ledger.js'
+test('calendar series includes empty intervals, partial usage and ISO cross-year weeks', () => {
+  const now = new Date(2021, 0, 1)
+  const row = {
+    period: '2020-W53',
+    role: 'Pilot',
+    tokens: 5,
+    runs: 1,
+    missing: 1,
+    accepted: 0,
+    rework: 0,
+    takeovers: 0,
+  }
+  const series = timeline([row, row], 'week', now)
+  assert.equal(series.length, 8)
+  assert.equal(series.at(-1).Pilot, 10)
+  assert.equal(series.at(-1).missing, 2)
+  assert.equal(series.at(-2).runs, 0)
+  assert.equal(timeline([], 'month', now).at(-2).period, '2020-12')
+  assert.equal(timeline([], 'day', now).at(-2).period, '2020-12-31')
+})
 import { workspace, preflight } from './workspace.js'
 import { dashboard, register } from './dashboard.js'
 import { prepare, guardOperator, observe } from './protocol.js'
+import { policy, modelFault, heartbeat } from './scheduler.js'
+
+test('dispatch ceiling respects host and user; invalid preferences fall back', () => {
+  const config = { parallel: { get: () => 7 }, strategy: { get: () => 'lean' } }
+  assert.equal(policy(config, 8).limit, 7)
+  assert.equal(policy(config, 2).limit, 2)
+  assert.equal(policy({}, 8).mode, 'save')
+  assert.equal(policy({ parallel: { get: () => -1 } }, 8).limit, 5)
+  const turn = newTurn()
+  reserve(turn, {}, 'one', 1)
+  assert.throws(() => reserve(turn, {}, 'two', 1), /limit 1/)
+})
+test('coding receives scoped writes, contradictory read-only dispatch fails before activation', () => {
+  const o = {
+    goal: 'edit',
+    plan: 'update',
+    constraints: 'local',
+    scope: ['READ_ONLY'],
+    acceptance: 'test',
+    evidence: 'line',
+  }
+  for (const name of ['edit', 'write', 'bash'])
+    assert.throws(() => prepare({ ...o, requiredTools: [name] }), /READ_ONLY/)
+  const j = prepare({ ...o, scope: ['a.js'] })
+  assert.ok(j.allowed.has('write') && j.allowed.has('edit'))
+  assert.equal(guardOperator(j, { name: 'write', arguments: { file_path: 'a.js' } }), undefined)
+  assert.match(guardOperator(j, { name: 'write', arguments: { file_path: 'b.js' } }), /outside scope/)
+})
 
 test('nested review summaries preserve findings without forwarding full logs', async () => {
   const { briefReport } = await import('./protocol.js')
@@ -238,4 +286,38 @@ test('temporary real Git checkout: sibling worktree, target collisions and symli
   assert.equal(isolated.repo, ws.repo)
   await preflight(isolated, signal)
   await assert.rejects(workspace(parent, { scope: ['a'], worktree: root }, signal), /separate/)
+})
+
+test('model outages, blocked permissions and configurable progress window', () => {
+  for (const m of [
+    'quota exceeded',
+    '余额不足',
+    'HTTP 402',
+    'ECONNRESET',
+    '503',
+    'rate_limit',
+    'model not found',
+    'fetch failed',
+    'timed out',
+  ])
+    assert.ok(modelFault(m), m)
+  for (const m of ['permission denied', 'sandbox timeout', 'cancelled', 'refusal', 'malformed report'])
+    assert.equal(modelFault(m), undefined)
+  const job = { started: 0, progress: 0, idleMs: 10000 }
+  heartbeat(job, 9000)
+  assert.equal(watch(job, 10000), undefined)
+  assert.match(watch(job, 19000), /timeout/)
+})
+test('a failover keeps separate model usage and original review id', () => {
+  const l = new Ledger()
+  l.begin('id', 's', 'Operator', { provider: 'old', model: 'a' }, 'task')
+  l.usage('id', 2)
+  l.switchRoute('id', { provider: 'new', model: 'b' }, 'quota')
+  l.usage('id', 3)
+  l.finish('id', 'ACCEPT')
+  const rows = l.summary('day').history
+  assert.equal(rows.length, 2)
+  assert.equal(rows.find((r) => r.id === 'id').tokens, 3)
+  assert.equal(rows.find((r) => r.status === 'FAILOVER').tokens, 2)
+  l.close()
 })

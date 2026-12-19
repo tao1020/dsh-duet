@@ -74,11 +74,75 @@ window.__ModuleLoader__.load({
       permission: '权限',
       unconfirmed: '未确认停止',
       session: '会话模型',
-      policy: '每会话最多 5 单，直接执行 5 次，普通复核 3 次，高风险复核 10 次。',
+      policy: '普通复核 3 次，高风险复核 10 次。编码单可在指定文件内写入，审查单只读。',
+      strategy: 'Token 节省策略',
+      FAILOVER: '已切换模型',
+      backup: '备用副模型',
+      addBackup: '添加备用模型',
+      up: '上移',
+      down: '下移',
+      remove: '移除',
+      duplicate: '副模型重复，请选择其他模型。',
+      idleSeconds: '无响应超时（秒，10–900）',
+      backupHint:
+        '首选不可用、额度用尽或无响应时，按顺序切换。任务可能发送给不同服务商。执行过写入或命令后不会自动重跑。',
+      balanced: '均衡',
+      saveMode: '节省（推荐）',
+      lean: '极致节省',
+      parallel: '每会话并发上限',
+      host: '宿主上限',
+      balancedHint: '主模型可直接操作 5 次，批量工作交给副模型。',
+      saveHint: '主模型最多直接操作 2 次，优先派发编码和测试。',
+      leanHint: '执行工作交给副模型，主模型负责决策、复核和必要接管。',
+      Pilot: '主模型',
+      Operator: '副模型',
+      Reviewer: '独立审查',
+      all: '全部',
+      live: '进行中',
+      attention: '需关注',
+      finished: '已结束',
+      search: '搜索任务、会话、状态或模型',
+      noMatch: '没有匹配的记录',
+      overview: '协作概览',
+      restart: '请在任务结束后重启 DSH，以加载新版统计服务。',
+      breakdown: '按模型查看明细',
+      unsettled: '仅统计已结算记录，按开始时间归组，含缓存。',
+      incomplete: '部分用量未知，数字仅含已知部分',
+      noUsage: '本期暂无已结算记录',
+      more: '显示更多',
+      updated: '更新于',
+      RUNNING: '运行中',
+      ACCEPT: '已通过',
+      SUBMITTED: '待验收',
+      BLOCKED: '受阻',
+      REWORK: '需返工',
+      REDESIGN: '需重新设计',
+      INVESTIGATE: '需核查',
+      INTERRUPTED: '已中断',
+      DONE: '已完成',
+      CANCELLED: '已取消',
+      SUPERSEDED: '已替代',
+      DRAINED: '已退出',
+      CLOSED: '已关闭',
+      turn: '回合',
       partial: '以下服务商加载失败：',
-      same: '两个角色使用同一模型，不会分摊到其他订阅。',
+      paused: '同模型暂停',
+      same: '主副模型相同，Duet 暂停派单。换成不同模型后自动恢复。',
     }
     const en = {
+      RUNNING: 'Running',
+      ACCEPT: 'Accepted',
+      SUBMITTED: 'In review',
+      BLOCKED: 'Blocked',
+      REWORK: 'Rework',
+      REDESIGN: 'Redesign',
+      INVESTIGATE: 'Investigate',
+      INTERRUPTED: 'Interrupted',
+      DONE: 'Done',
+      CANCELLED: 'Cancelled',
+      SUPERSEDED: 'Superseded',
+      DRAINED: 'Drained',
+      CLOSED: 'Closed',
       active: 'On',
       inactive: 'Off',
       enable: 'Enable by default',
@@ -150,9 +214,47 @@ window.__ModuleLoader__.load({
       permission: 'Permission',
       unconfirmed: 'Unconfirmed stops',
       session: 'Session model',
-      policy: 'Per session: 5 orders, 5 direct attempts, 3 ordinary or 10 high-risk checks.',
+      policy: '3 ordinary or 10 high-risk checks. Scoped coding allows writes; reviews are read-only.',
+      strategy: 'Token strategy',
+      FAILOVER: 'Switched model',
+      backup: 'Backup Operator',
+      addBackup: 'Add backup',
+      up: 'Move up',
+      down: 'Move down',
+      remove: 'Remove',
+      duplicate: 'Choose distinct Operator models.',
+      idleSeconds: 'Idle timeout (seconds, 10–900)',
+      backupHint:
+        'Try backups in order on outages, quota exhaustion or inactivity. Tasks may go to other providers. Never replay writes or commands.',
+      balanced: 'Balanced',
+      saveMode: 'Save (recommended)',
+      lean: 'Maximum savings',
+      parallel: 'Concurrent orders per session',
+      host: 'Host limit',
+      balancedHint: '5 direct attempts; delegate bulk work.',
+      saveHint: '2 direct attempts; delegate coding and tests early.',
+      leanHint: 'Delegate all execution except verification and explicit takeover.',
+      Pilot: 'Pilot',
+      Operator: 'Operator',
+      Reviewer: 'Reviewer',
+      all: 'All',
+      live: 'Live',
+      attention: 'Needs attention',
+      finished: 'Finished',
+      search: 'Search tasks, sessions, status or models',
+      noMatch: 'No matching records',
+      overview: 'Activity',
+      restart: 'Restart DSH after active tasks finish to load the updated statistics service.',
+      breakdown: 'Model breakdown',
+      unsettled: 'Settled records by start date, including cache.',
+      incomplete: 'Partial usage; known tokens only',
+      noUsage: 'No settled records in this period',
+      more: 'Show more',
+      updated: 'Updated',
+      turn: 'Turn',
       partial: 'Could not load: ',
-      same: 'Both roles use the same model. Usage will not be split across subscriptions.',
+      paused: 'Same model · paused',
+      same: 'Duet pauses when both roles use the same model and resumes when they differ.',
     }
     const css = `
       .duet-settings{max-width:44rem;margin-inline:auto;padding:1.25rem;display:grid;gap:1rem;max-height:80vh;overflow:auto;box-sizing:border-box;color:var(--dsw-alias-label-primary);line-height:1.5}
@@ -184,6 +286,18 @@ window.__ModuleLoader__.load({
           const [notice, setNotice] = useState('')
           const [catalog, setCatalog] = useState(null)
           const [generation, refresh] = useState(0)
+          const [cap, setCap] = useState(null)
+          useEffect(() => {
+            let alive = true
+            request({ action: 'policy' })
+              .then((p) => {
+                if (alive) setCap(p.host)
+              })
+              .catch(() => {})
+            return () => {
+              alive = false
+            }
+          }, [generation, source.revision])
           useEffect(() => {
             let alive = true
             setCatalog(null)
@@ -216,7 +330,13 @@ window.__ModuleLoader__.load({
           }, [])
           if (source.status !== 'ready' || !source.value)
             return h('p', { role: 'status' }, t(source.status === 'loading' ? 'loading' : 'unavailable'))
-          const value = edit?.value ?? source.value
+          const value = {
+            strategy: 'save',
+            parallel: 5,
+            backups: [],
+            idleSeconds: 300,
+            ...(edit?.value ?? source.value),
+          }
           const groups = catalog?.groups ?? []
           const entries = new Map()
           for (const group of groups)
@@ -235,15 +355,26 @@ window.__ModuleLoader__.load({
             setNotice('')
             setEdit({ revision: edit?.revision ?? source.revision, value: { ...value, ...patch } })
           }
-          function role(field) {
-            const route = value[field] ?? {}
+          function move(i, delta) {
+            const backups = value.backups.slice()
+            const [entry] = backups.splice(i, 1)
+            if (delta) backups.splice(i + delta, 0, entry)
+            change({ backups })
+          }
+          function role(field, index) {
+            const backup = index !== undefined
+            const route = backup ? value.backups[index] : (value[field] ?? {})
+            const update = (r) =>
+              change(
+                backup ? { backups: value.backups.map((old, i) => (i === index ? r : old)) } : { [field]: r },
+              )
             const picked = entries.get(key(route))
             const efforts = picked?.efforts ?? []
             const input = id + field
             return h(
               'fieldset',
-              { disabled: locked },
-              h('legend', null, t(field)),
+              { disabled: locked, key: field },
+              h('legend', null, backup ? `${t('backup')} ${index + 1}` : t(field)),
               h(
                 'div',
                 { className: 'fields' },
@@ -259,7 +390,7 @@ window.__ModuleLoader__.load({
                       value: key(route),
                       disabled: !groups.length,
                       required: value.enabled && field !== 'pilot',
-                      onChange: (e) => change({ [field]: entries.get(e.target.value)?.route ?? follow }),
+                      onChange: (e) => update(entries.get(e.target.value)?.route ?? follow),
                     },
                     h(
                       'option',
@@ -302,7 +433,7 @@ window.__ModuleLoader__.load({
                         id: input + '-effort',
                         name: field + 'Effort',
                         value: route.reasoningEffort || '',
-                        onChange: (e) => change({ [field]: { ...route, reasoningEffort: e.target.value } }),
+                        onChange: (e) => update({ ...route, reasoningEffort: e.target.value }),
                       },
                       h('option', { value: '' }, t('auto')),
                       route.reasoningEffort &&
@@ -312,6 +443,23 @@ window.__ModuleLoader__.load({
                     ),
                   ),
               ),
+              backup &&
+                h(
+                  'div',
+                  { className: 'row' },
+                  ...['up', 'down', 'remove'].map((k, i) =>
+                    h(
+                      'button',
+                      {
+                        key: k,
+                        type: 'button',
+                        disabled: i === 0 ? index === 0 : i === 1 && index === value.backups.length - 1,
+                        onClick: () => move(index, [-1, 1, 0][i]),
+                      },
+                      t(k),
+                    ),
+                  ),
+                ),
             )
           }
           async function save(event) {
@@ -319,11 +467,36 @@ window.__ModuleLoader__.load({
             if (locked || !edit) return
             const roles = ['pilot', 'operator', 'reviewer']
             const onlyDisable =
-              !value.enabled && source.value.enabled && roles.every((k) => value[k] === source.value[k])
-            for (const field of onlyDisable ? [] : roles) {
-              if (field !== 'operator' && !value[field]?.model) continue
-              const route = value[field],
-                entry = entries.get(key(route))
+              !value.enabled &&
+              source.value.enabled &&
+              roles.every((k) => value[k] === source.value[k]) &&
+              value.idleSeconds === (source.value.idleSeconds ?? 300) &&
+              JSON.stringify(value.backups) === JSON.stringify(source.value.backups ?? []) &&
+              value.strategy === (source.value.strategy ?? 'save') &&
+              value.parallel === (source.value.parallel ?? 5)
+            const seen = new Set()
+            const selections = [
+              ...roles.map((field) => [field, value[field]]),
+              ...value.backups.map((r, i) => ['backup' + i, r]),
+            ]
+            for (const [field, route] of onlyDisable ? [] : selections) {
+              const operator = field === 'operator' || field.startsWith('backup')
+              if (!operator && !route?.model) continue
+              if (operator && seen.has(key(route))) {
+                setNotice('duplicate')
+                event.currentTarget.elements.namedItem(field)?.focus()
+                return
+              }
+              if (operator) seen.add(key(route))
+              const entry = entries.get(key(route))
+              if (
+                !entry &&
+                field === 'operator' &&
+                route?.model &&
+                key(route) === key(source.value.operator) &&
+                value.backups.some((r) => entries.has(key(r)))
+              )
+                continue
               if (
                 !entry ||
                 (route.reasoningEffort && !entry.efforts.some((e) => e.id === route.reasoningEffort))
@@ -335,7 +508,11 @@ window.__ModuleLoader__.load({
             }
             setSaving(true)
             try {
-              const ops = (onlyDisable ? ['enabled'] : [...roles, 'enabled']).map((field) => ({
+              const ops = (
+                onlyDisable
+                  ? ['enabled']
+                  : [...roles, 'strategy', 'parallel', 'backups', 'idleSeconds', 'enabled']
+              ).map((field) => ({
                 op: 'set',
                 path: [field],
                 value: value[field] ?? {},
@@ -374,6 +551,72 @@ window.__ModuleLoader__.load({
             ),
             source.value.enabled && h('p', { id: id + '-exit', className: 'quiet' }, t('exit')),
             h('p', { className: 'quiet' }, t('scope')),
+            h(
+              'fieldset',
+              null,
+              h('legend', null, t('strategy')),
+              h(
+                'div',
+                { className: 'fields' },
+                h(
+                  'div',
+                  null,
+                  h(
+                    'select',
+                    {
+                      'aria-label': t('strategy'),
+                      name: 'strategy',
+                      disabled: locked,
+                      value: value.strategy,
+                      onChange: (e) => change({ strategy: e.target.value }),
+                    },
+                    ['balanced', 'save', 'lean'].map((k) =>
+                      h('option', { key: k, value: k }, t(k === 'save' ? 'saveMode' : k)),
+                    ),
+                  ),
+                ),
+                h(
+                  'div',
+                  null,
+                  h(
+                    'label',
+                    null,
+                    t('parallel'),
+                    ' ',
+                    h('input', {
+                      type: 'number',
+                      style: {
+                        width: '5rem',
+                        color: 'inherit',
+                        background: 'transparent',
+                        padding: '.4rem',
+                        border: '1px solid var(--dsw-alias-border-l2,currentColor)',
+                        borderRadius: '.4rem',
+                      },
+                      name: 'parallel',
+                      min: 1,
+                      step: 1,
+                      max: cap ? Math.max(cap, source.value.parallel ?? 5) : Number.MAX_SAFE_INTEGER,
+                      required: true,
+                      disabled: locked,
+                      value: value.parallel,
+                      onChange: (e) =>
+                        change({ parallel: e.target.value === '' ? '' : Number(e.target.value) }),
+                    }),
+                  ),
+                ),
+              ),
+              h(
+                'p',
+                { className: 'quiet' },
+                t(value.strategy + 'Hint'),
+                ' ',
+                t('host'),
+                ': ',
+                cap ?? t('unknown'),
+                cap && value.parallel > cap ? ` → ${cap}` : '',
+              ),
+            ),
             !source.writable && h('p', null, t('readonly')),
             !catalog && h('progress', { 'aria-label': t('loading') }),
             catalog?.error && h('p', { role: 'alert' }, catalog.error),
@@ -402,6 +645,40 @@ window.__ModuleLoader__.load({
               ),
             role('pilot'),
             role('operator'),
+            ...value.backups.map((_, i) => role('backup' + i, i)),
+            h(
+              'div',
+              { className: 'row spread' },
+              h(
+                'button',
+                {
+                  type: 'button',
+                  disabled: locked || !groups.length,
+                  onClick: () => change({ backups: [...value.backups, follow] }),
+                },
+                t('addBackup'),
+              ),
+              h(
+                'label',
+                { htmlFor: id + 'idle' },
+                t('idleSeconds'),
+                ' ',
+                h('input', {
+                  id: id + 'idle',
+                  type: 'number',
+                  name: 'idleSeconds',
+                  required: true,
+                  min: 10,
+                  max: 900,
+                  step: 1,
+                  disabled: locked,
+                  value: value.idleSeconds,
+                  onChange: (e) =>
+                    change({ idleSeconds: e.target.value === '' ? '' : Number(e.target.value) }),
+                }),
+              ),
+            ),
+            h('p', { className: 'quiet' }, t('backupHint')),
             key(value.pilot) &&
               key(value.pilot) === key(value.operator) &&
               h('p', { role: 'status' }, t('same')),
@@ -457,9 +734,17 @@ window.__ModuleLoader__.load({
         }
         const route = (r) =>
           r?.model ? [r.provider, r.model, r.reasoningEffort].filter(Boolean).join(' / ') : t('unknown')
+        const emptySubscribe = () => () => {},
+          emptyModel = () => null
         function Switch({ sessionId, useSession }) {
           const running = useSession((s) => s.running),
             child = useSession((s) => !!s.subagent)
+          const store =
+            sessionId && !child ? ctx.get('modelDirectories')?.directoryFor(sessionId).store : null
+          const selected = useSyncExternalStore(
+            store?.subscribe ?? emptySubscribe,
+            store?.getSnapshot ?? emptyModel,
+          )?.current
           const source = useSyncExternalStore(subscribe, snapshot)
           const [state, set] = useState(null),
             [busy, lock] = useState(false),
@@ -509,6 +794,9 @@ window.__ModuleLoader__.load({
           if (!sessionId || child) return null
           const current = state?.session === sessionId ? state : null
           const on = !!current?.enabled
+          const primary = key(current?.primary)
+          const paused =
+            on && !!primary && [key(selected ?? current?.pilot), key(current.fixed)].includes(primary)
           const setup = current && !current.ready && !current.active
           const label =
             error === 'missing'
@@ -521,16 +809,25 @@ window.__ModuleLoader__.load({
                     ? t(on ? 'missingState' : 'setup')
                     : current.draining
                       ? t('draining')
-                      : on && running && !current.active
-                        ? t('next')
-                        : t(on ? 'on' : 'off')
+                      : paused
+                        ? t('paused')
+                        : on && running && !current.active
+                          ? t('next')
+                          : t(on ? 'on' : 'off')
           const title = error
             ? t(error)
             : setup
               ? t('missing')
               : [
-                  t('pilot') + ': ' + (current?.pilot?.model ? route(current.pilot) : t('session')),
-                  t('operator') + ': ' + route(current?.operator),
+                  ...(paused ? [t('same')] : []),
+                  t('pilot') +
+                    ': ' +
+                    (selected
+                      ? route(selected)
+                      : current?.pilot?.model
+                        ? route(current.pilot)
+                        : t('session')),
+                  t('operator') + ': ' + route(current?.primary ?? current?.operator),
                   current?.mode === 'inherit' ? t('inherit') : t(on ? 'on' : 'off'),
                   t('toggleHelp'),
                 ].join('\n')
@@ -594,155 +891,351 @@ window.__ModuleLoader__.load({
             ),
           )
         }
+        const boardCSS = `
+.duet-dashboard{container:duet / inline-size;--line:var(--dsw-alias-border-l2,currentColor);--tint:color-mix(in srgb,currentColor 4%,transparent);--Pilot:var(--dsw-alias-state-business-primary,currentColor);--Operator:var(--dsw-alias-state-success-primary,var(--dsw-alias-label-secondary));--Reviewer:var(--dsw-alias-state-warning-primary,currentColor);width:100%;max-width:86rem;max-height:100%;height:100%;align-content:start;grid-template-columns:minmax(0,1fr);overflow-wrap:anywhere;font-variant-numeric:tabular-nums;padding:clamp(.85rem,2.4vw,2.5rem);gap:1.35rem}
+.duet-dashboard h1{font-size:1.55rem;margin:0;letter-spacing:-.04em}.duet-dashboard h2{font-size:1.05rem}.duet-dashboard button{min-height:2.15rem;font-size:.85rem}.duet-dashboard button:hover,.duet-dashboard summary:hover{background:var(--tint)}
+.duet-dashboard .segment{display:inline-flex;gap:.18rem;background:var(--tint);padding:.22rem;border-radius:.65rem;flex-wrap:wrap}.duet-dashboard .segment button{border:0;background:transparent;min-width:3rem}.duet-dashboard button[aria-pressed=true]{background:var(--dsw-alias-bg-base);box-shadow:0 0 0 1px var(--line);font-weight:650;color:var(--Pilot)}
+.duet-dashboard .board{border:1px solid var(--line);border-radius:1rem;padding:1.15rem;display:grid;gap:1rem;background:linear-gradient(120deg,color-mix(in srgb,var(--Pilot) 5%,transparent),transparent 60%)}
+.duet-dashboard .plot{display:grid;gap:1.5rem;grid-template-columns:minmax(0,1fr)}.duet-dashboard .plot aside{display:grid;align-content:center;gap:.62rem}.duet-dashboard .number{font-size:clamp(1.4rem,3.4cqi,2.25rem);font-weight:620;line-height:1.2;letter-spacing:-.04em}
+.duet-dashboard .bars{display:flex;gap:.2rem;background:repeating-linear-gradient(to top,transparent 0 calc(25% - 1px),var(--line) calc(25% - 1px) 25%) 0 0/100% 9rem no-repeat;align-items:start}
+.duet-dashboard .bars button{display:grid;gap:.4rem;flex:1;min-width:0;justify-items:center;align-content:start;padding:0;border:0;background:transparent;font-size:.73rem;box-shadow:none;white-space:nowrap}.duet-dashboard .bars button:is(:hover,[aria-pressed=true]){background:var(--tint);text-decoration:underline;text-underline-offset:.3em}
+.duet-dashboard .stack{display:flex;flex-direction:column-reverse;height:9rem;width:55%;max-width:2.6rem;overflow:hidden}.duet-dashboard .stack i{border-radius:.22rem;box-shadow:inset 0 -1px var(--dsw-alias-bg-base)}.duet-dashboard .dot{display:inline-block;width:.62rem;height:.62rem;border-radius:.2rem;margin-inline-end:.45rem}
+.duet-dashboard .strip{padding-block-start:.85rem;border-top:1px solid var(--line);gap:1rem;font-size:.9rem}.duet-dashboard .scroll{overflow:auto}.duet-dashboard table{border-collapse:collapse;width:100%;font-size:.85rem}.duet-dashboard :is(th,td){padding:.55rem;white-space:nowrap;text-align:end;border-bottom:1px solid var(--line)}.duet-dashboard :is(td,th):nth-child(-n+3){text-align:start}.duet-dashboard meter{display:block}
+.duet-dashboard summary{cursor:pointer;padding:.65rem 0}.duet-dashboard input[type=search]{min-width:0;flex:1 1 13rem;background:var(--tint);color:inherit;font:inherit;font-size:.87rem;border:1px solid var(--line);border-radius:.65rem;padding:.55rem .75rem}.duet-dashboard select{width:auto;min-height:2.2rem;font-size:.87rem}
+.duet-dashboard .entry{border-block-end:1px solid var(--line)}.duet-dashboard .entry summary{display:grid;grid-template-columns:1fr auto;align-items:center;gap:.45rem 1rem;font-size:.9rem;padding:.85rem .25rem}.duet-dashboard .subject{grid-column:1/-1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.duet-dashboard .entry[open] .subject{white-space:normal}.duet-dashboard .subject:before{content:'›';display:inline-block;margin-right:.6rem}.duet-dashboard [open]>.rowTitle .subject:before{transform:rotate(90deg)}.duet-dashboard .badge{width:fit-content;background:var(--tint);padding:.16rem .55rem;border-radius:1rem;font-size:.79rem}.duet-dashboard .live{color:var(--Pilot)}.duet-dashboard .attention{border:1px dashed currentColor}.duet-dashboard .meta{padding:.8rem 1rem;background:var(--tint);border-radius:.6rem;margin-bottom:.7rem}.duet-dashboard pre{white-space:pre-wrap;font:inherit;user-select:text}
+@container duet (min-width:46rem){.duet-dashboard .plot{grid-template-columns:minmax(0,1fr) minmax(14rem,28%)}.duet-dashboard .plot aside{border-left:1px solid var(--line);padding-left:1.5rem}.duet-dashboard .entry summary{grid-template-columns:minmax(0,1fr) 6rem 7rem 8rem 8rem}.duet-dashboard .subject{grid-column:auto}.duet-dashboard .amount{text-align:end}}
+@container duet (max-width:30rem){.duet-dashboard .bars button{font-size:.65rem}.duet-dashboard .board{padding:.65rem}.duet-dashboard .bars button:nth-child(even):not(:last-child):not([aria-pressed=true]) small{visibility:hidden}}`
+        const roles = ['Pilot', 'Operator', 'Reviewer']
+        const dot = (role) =>
+          h('i', { className: 'dot', style: { background: `var(--${role})` }, 'aria-hidden': true })
+        const number = (n) => n.toLocaleString()
+        const total = (b) => b.Pilot + b.Operator + b.Reviewer
+        function segment(keys, value, choose, label, render = t) {
+          return h(
+            'div',
+            { className: 'segment', role: 'group', 'aria-label': label },
+            keys.map((k) =>
+              h(
+                'button',
+                { type: 'button', key: k, 'aria-pressed': k === value, onClick: () => choose(k) },
+                render(k),
+              ),
+            ),
+          )
+        }
+        function Trend({ series, period, pick }) {
+          const [focus, select] = useState(null)
+          const current = series.find((b) => b.period === focus) ?? series.at(-1)
+          const max = Math.max(1, ...series.map(total))
+          const label = (b) =>
+            [
+              b.period,
+              ...roles.map((k) => `${t(k)}: ${number(b[k])}`),
+              b.missing ? t('incomplete') : '',
+            ].join(' · ')
+          return h(
+            'section',
+            { className: 'board' },
+            h(
+              'div',
+              { className: 'row spread' },
+              h('h2', null, t('totals')),
+              segment(
+                ['day', 'week', 'month'],
+                period,
+                (k) => {
+                  select(null)
+                  pick(k)
+                },
+                t('period'),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'plot' },
+              h(
+                'div',
+                { className: 'bars' },
+                series.map((b) =>
+                  h(
+                    'button',
+                    {
+                      type: 'button',
+                      key: b.period,
+                      'aria-label': label(b),
+                      title: label(b),
+                      'aria-pressed': current === b,
+                      onClick: () => select(b.period),
+                    },
+                    h(
+                      'span',
+                      { className: 'stack' },
+                      roles.map((k) =>
+                        h('i', {
+                          key: k,
+                          style: {
+                            background: `var(--${k})`,
+                            height: (100 * b[k]) / max + '%',
+                            minHeight: b[k] ? 2 : 0,
+                          },
+                        }),
+                      ),
+                    ),
+                    h('small', null, b.period.slice(5), b.missing ? '*' : ''),
+                  ),
+                ),
+              ),
+              h(
+                'aside',
+                { 'aria-live': 'polite' },
+                h('span', { className: 'quiet' }, current.period, ' · Tokens'),
+                h(
+                  'strong',
+                  { className: 'number' },
+                  current.runs
+                    ? current.missing && !total(current)
+                      ? t('unknown')
+                      : number(total(current)) + (current.missing ? '*' : '')
+                    : '—',
+                ),
+                roles.map((k) =>
+                  h(
+                    'div',
+                    { key: k, className: 'row spread' },
+                    h('span', null, dot(k), t(k)),
+                    h('b', null, current.runs && (!current.missing || current[k]) ? number(current[k]) : '—'),
+                  ),
+                ),
+              ),
+            ),
+            h(
+              'div',
+              { className: 'row strip' },
+              ['runs', 'accepted', 'rework', 'takeovers'].map((k) =>
+                h('span', { key: k }, t(k), ' ', h('strong', null, current[k])),
+              ),
+              !current.runs && h('span', null, t('noUsage')),
+            ),
+            h(
+              'p',
+              { className: 'quiet' },
+              t('unsettled'),
+              series.some((b) => b.missing) ? ' * ' + t('incomplete') : '',
+            ),
+          )
+        }
+        function category(r) {
+          if (
+            (!r.ended && !r.live) ||
+            ['BLOCKED', 'INTERRUPTED', 'REWORK', 'REDESIGN', 'INVESTIGATE'].includes(r.status)
+          )
+            return 'attention'
+          return r.live ? 'live' : 'finished'
+        }
         function Dashboard() {
           const [period, pick] = useState('day'),
             [data, set] = useState(null),
             [check, inspect] = useState(null),
             [error, fail] = useState(false),
-            [busy, lock] = useState(false)
-          async function load(action = 'summary', extra = {}) {
-            lock(true)
-            fail(false)
+            [busy, lock] = useState(false),
+            [query, search] = useState(''),
+            [role, filterRole] = useState('all'),
+            [filter, choose] = useState('all'),
+            [count, show] = useState(20)
+          const seq = useRef(0),
+            pending = useRef(false)
+          async function load(action = 'summary', extra = {}, quiet = false) {
+            if (quiet && pending.current) return
+            const id = ++seq.current
+            pending.current = true
+            lock(!quiet)
             try {
               const reply = await request({ action, period, ...extra })
+              if (seq.current !== id) return
+              fail(false)
               if (action === 'check') inspect(reply)
-              else set(reply)
+              else set({ ...reply, time: new Date() })
             } catch {
-              fail(true)
+              if (seq.current === id) fail(true)
             } finally {
-              lock(false)
+              if (seq.current === id) {
+                lock(false)
+                pending.current = false
+              }
             }
           }
           useEffect(() => {
             load()
+            const timer = setInterval(() => {
+              if (!document.hidden) load('summary', {}, true)
+            }, 15000)
+            return () => {
+              clearInterval(timer)
+              seq.current++
+            }
           }, [period])
           const button = (key, click) =>
             h('button', { type: 'button', disabled: busy, onClick: click }, t(key))
-          const tokens = (r) => (r.missing || r.tokens === null ? t('unknown') : r.tokens.toLocaleString())
+          const tokens = (r) => (r.missing || r.tokens == null ? t('unknown') : number(r.tokens))
           const rows = data?.totals ?? [],
-            max = rows.reduce((v, r) => Math.max(v, r.tokens), 1)
-          const records = data?.history ?? []
+            max = rows.reduce((v, r) => Math.max(v, r.tokens), 1),
+            records = data?.history ?? []
+          const caption = (r) => {
+            if (r.role !== 'Pilot') return r.goal
+            const child = records.find(
+              (x) =>
+                x.session === r.session &&
+                x.role === 'Operator' &&
+                x.started >= r.started &&
+                x.started <= (r.ended ?? Infinity),
+            )
+            return (child?.goal ?? r.model) + ' · ' + r.goal.replace(/^Turn /, t('turn') + ' ')
+          }
+          const status = (r) => (!r.ended && !r.live ? t('pending') : zh[r.status] ? t(r.status) : r.status)
+          const visible = records.filter(
+            (r) =>
+              (role === 'all' || r.role === role) &&
+              [caption(r), r.session, r.status, status(r), r.model, r.goal]
+                .join(' ')
+                .toLowerCase()
+                .includes(query.trim().toLowerCase()),
+          )
+          const subset = (k) => (k === 'all' ? visible : visible.filter((r) => category(r) === k))
+          const matches = subset(filter)
           function record(r) {
             const interrupted = !r.ended && !r.live
             return h(
               'details',
-              { key: r.id },
+              { key: r.id, className: 'entry' },
               h(
                 'summary',
-                null,
-                new Date(r.started).toLocaleString(),
-                ' · ',
-                r.role,
-                ' · ',
-                interrupted ? t('pending') : r.status,
-                ' · ',
-                r.goal,
+                { className: 'rowTitle' },
+                h('span', { className: 'subject', title: caption(r) }, caption(r)),
+                h('span', null, dot(r.role), t(r.role)),
+                h('span', { className: 'badge ' + category(r) }, status(r)),
+                h(
+                  'span',
+                  { className: 'quiet' },
+                  new Date(r.started).toLocaleString(undefined, {
+                    month: '2-digit',
+                    day: '2-digit',
+                    hour: '2-digit',
+                    minute: '2-digit',
+                    hour12: false,
+                  }),
+                ),
+                h('span', { className: 'amount' }, tokens(r)),
               ),
-              h('p', { className: 'quiet' }, r.session, ' / ', r.id),
               h(
-                'p',
-                null,
-                r.model,
-                ' · ',
-                tokens(r),
-                ' Tokens · ',
-                r.ended ? `${((r.ended - r.started) / 1000).toFixed(1)} ${t('elapsed')}` : '—',
+                'div',
+                { className: 'meta' },
+                h(
+                  'p',
+                  null,
+                  r.model,
+                  ' · ',
+                  tokens(r),
+                  ' Tokens · ',
+                  r.ended || r.live
+                    ? `${(((r.ended ?? data.time.getTime()) - r.started) / 1000).toFixed(1)} ${t('elapsed')}`
+                    : '—',
+                ),
+                h('p', { className: 'quiet' }, r.session, ' / ', r.id, ' · ', r.status),
+                r.evidence && h('pre', null, r.evidence),
+                interrupted && h('p', null, t('recovery')),
+                interrupted && button('close', () => load('close', { session: r.session, id: r.id })),
               ),
-              r.evidence && h('pre', null, r.evidence),
-              interrupted && h('p', null, t('recovery')),
-              interrupted && button('close', () => load('close', { session: r.session, id: r.id })),
             )
           }
           return h(
             'section',
             { className: 'duet-settings duet-dashboard' },
-            h(
-              'style',
-              null,
-              css +
-                `
-            .duet-dashboard{max-width:72rem;max-height:100%;height:100%;align-content:start;overflow-wrap:anywhere}
-            .duet-dashboard .scroll{overflow:auto}.duet-dashboard table{border-collapse:collapse;inline-size:100%;font-variant-numeric:tabular-nums}
-            .duet-dashboard :is(th,td,details){padding:.6rem;border-block-end:1px solid var(--dsw-alias-border-l2,currentColor)}
-            .duet-dashboard :is(th,td){white-space:nowrap;text-align:end}.duet-dashboard :is(td,th):nth-child(-n+3){text-align:start}
-            .duet-dashboard summary{cursor:pointer}.duet-dashboard pre{white-space:pre-wrap;font:inherit}.duet-dashboard meter{display:block;width:6rem}`,
-            ),
+            h('style', null, css + boardCSS),
             h(
               'div',
               { className: 'row spread' },
-              h('h1', null, 'Duet'),
+              h(
+                'div',
+                null,
+                h('h1', null, 'Duet · ', t('overview')),
+                data?.policy &&
+                  h(
+                    'p',
+                    { className: 'quiet' },
+                    t(data.policy.mode === 'save' ? 'saveMode' : data.policy.mode),
+                    ' · ',
+                    t('parallel'),
+                    ' ',
+                    data.policy.limit,
+                  ),
+              ),
               h(
                 'div',
                 { className: 'row' },
+                h(
+                  'span',
+                  { className: 'quiet', role: 'status' },
+                  busy ? t('loading') : data ? t('updated') + ' ' + data.time.toLocaleTimeString() : '',
+                ),
                 button('refresh', () => load()),
-                button('check', () => load('check')),
+                button('check', () => (check ? inspect(null) : load('check'))),
               ),
             ),
             error && h('p', { role: 'alert' }, t('error')),
-            busy && h('progress', { 'aria-label': t('loading') }),
             check && h(Diagnostics, { check }),
-            records.filter((r) => !r.ended && !r.live).map(record),
-            h(
-              'div',
-              { className: 'row spread' },
-              h('h2', null, t('totals')),
-              h(
-                'label',
-                null,
-                t('period'),
-                ' ',
-                h(
-                  'select',
-                  { name: 'period', disabled: busy, value: period, onChange: (e) => pick(e.target.value) },
-                  ['day', 'week', 'month'].map((p) => h('option', { key: p, value: p }, t(p))),
-                ),
-              ),
-            ),
+            data?.timeline?.length
+              ? h(Trend, { series: data.timeline, period: data.period, pick })
+              : data && h('p', null, t('restart')),
             rows.length > 0 &&
               h(
-                'div',
-                { className: 'scroll', tabIndex: 0 },
+                'details',
+                null,
+                h('summary', null, t('breakdown')),
                 h(
-                  'table',
-                  null,
-                  h('caption', null, t(period) + ' · ' + t('totals')),
+                  'div',
+                  { className: 'scroll', tabIndex: 0 },
                   h(
-                    'thead',
+                    'table',
                     null,
+                    h('caption', null, t(data.period ?? period) + ' · ' + t('totals')),
                     h(
-                      'tr',
+                      'thead',
                       null,
-                      [
-                        'period',
-                        'role',
-                        'model',
-                        'Tokens',
-                        'elapsed',
-                        'runs',
-                        'accepted',
-                        'rework',
-                        'takeovers',
-                      ].map((k) => h('th', { key: k, scope: 'col' }, k === 'Tokens' ? k : t(k))),
-                    ),
-                  ),
-                  h(
-                    'tbody',
-                    null,
-                    rows.map((r) =>
                       h(
                         'tr',
-                        { key: JSON.stringify([r.period, r.role, r.model]) },
-                        h('th', { scope: 'row' }, r.period),
-                        h('td', null, r.role),
-                        h('td', null, r.model),
+                        null,
+                        [
+                          'period',
+                          'role',
+                          'model',
+                          'Tokens',
+                          'elapsed',
+                          'runs',
+                          'accepted',
+                          'rework',
+                          'takeovers',
+                        ].map((k) => h('th', { key: k, scope: 'col' }, k === 'Tokens' ? k : t(k))),
+                      ),
+                    ),
+                    h(
+                      'tbody',
+                      null,
+                      rows.map((r) =>
                         h(
-                          'td',
-                          null,
-                          tokens(r),
-                          !r.missing && h('meter', { 'aria-hidden': true, value: r.tokens, max }),
+                          'tr',
+                          { key: JSON.stringify([r.period, r.role, r.model]) },
+                          h('th', { scope: 'row' }, r.period),
+                          h('td', null, r.role),
+                          h('td', null, r.model),
+                          h(
+                            'td',
+                            null,
+                            tokens(r),
+                            !r.missing && h('meter', { 'aria-hidden': true, value: r.tokens, max }),
+                          ),
+                          h('td', null, (r.ms / 1000).toFixed(1)),
+                          [r.runs, r.accepted, r.rework, r.takeovers].map((v, i) => h('td', { key: i }, v)),
                         ),
-                        h('td', null, (r.ms / 1000).toFixed(1)),
-                        [r.runs, r.accepted, r.rework, r.takeovers].map((v, i) => h('td', { key: i }, v)),
                       ),
                     ),
                   ),
@@ -756,8 +1249,47 @@ window.__ModuleLoader__.load({
                 if (window.confirm(t('confirm'))) load('prune')
               }),
             ),
-            data && !records.length && h('p', null, t('empty')),
-            h('div', null, records.filter((r) => r.ended || r.live).map(record)),
+            h(
+              'div',
+              { className: 'row' },
+              segment(
+                ['all', 'live', 'attention', 'finished'],
+                filter,
+                (k) => {
+                  choose(k)
+                  show(20)
+                },
+                t('history'),
+                (k) => t(k) + ' ' + subset(k).length,
+              ),
+              h('input', {
+                type: 'search',
+                value: query,
+                placeholder: t('search'),
+                'aria-label': t('search'),
+                onChange: (e) => {
+                  search(e.target.value)
+                  show(20)
+                },
+              }),
+              h(
+                'select',
+                {
+                  'aria-label': t('role'),
+                  value: role,
+                  onChange: (e) => {
+                    filterRole(e.target.value)
+                    show(20)
+                  },
+                },
+                ['all', ...roles].map((k) =>
+                  h('option', { key: k, value: k }, k === 'all' ? t('role') + ' · ' + t(k) : t(k)),
+                ),
+              ),
+            ),
+            data && !matches.length && h('p', null, t(records.length ? 'noMatch' : 'empty')),
+            h('div', null, matches.slice(0, count).map(record)),
+            matches.length > count && button('more', () => show(count + 20)),
           )
         }
         const Icon = ({ size = 17 }) =>
