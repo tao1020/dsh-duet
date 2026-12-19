@@ -1,12 +1,21 @@
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
-import { guardOperator, observe, reads } from './protocol.js'
-import { Circuit, ResourceQueue, heartbeat, newTurn, trackCall } from './scheduler.js'
+import { guardOperator, observe, reads, writeTargets } from './protocol.js'
+import {
+  Circuit,
+  ResourceQueue,
+  heartbeat,
+  policy,
+  newTurn,
+  trackCall,
+  modelFault,
+  sameModel,
+} from './scheduler.js'
 import { Ledger, usageOf } from './ledger.js'
 import { pilotTools, directNames, forbidden } from './pilot.js'
 import { register } from './dashboard.js'
-import { fingerprintsOf } from './workspace.js'
+import { fingerprintsOf, preflight } from './workspace.js'
 
 const host = createRequire(
   process.env.DSH_INSTALL_DIR
@@ -16,18 +25,21 @@ const host = createRequire(
 const z = host('@deepseek-ai/schemastery')
 const { defineTool } = host('@deepseek-ai/dsh-tools')
 const { createUserMessage } = host('@deepseek-ai/dsh-llm')
-const selection = () =>
-  z
-    .object({
-      provider: z.string().default(''),
-      model: z.string().default(''),
-      reasoningEffort: z.string().default(''),
-    })
-    .volatile()
+const routeSchema = () =>
+  z.object({
+    provider: z.string().default(''),
+    model: z.string().default(''),
+    reasoningEffort: z.string().default(''),
+  })
+const selection = () => routeSchema().volatile()
 export const Config = z.object({
   enabled: z.boolean().default(false).volatile(),
+  strategy: z.string().default('save').volatile(),
+  parallel: z.number().default(5).volatile(),
   pilot: selection(),
   operator: selection(),
+  backups: z.array(routeSchema()).default([]).volatile(),
+  idleSeconds: z.number().default(300).volatile(),
   reviewer: selection(),
 })
 export const inject = ['settings', 'tools', 'subagents']
@@ -49,6 +61,7 @@ function model(route) {
   }
 }
 function pilotGuard(state, allowed, exec) {
+  if (state.paused) return
   const { turn } = state
   if (state.direct)
     return recursive.has(exec.name) || exec.name.startsWith('duet_')
@@ -69,8 +82,10 @@ function pilotGuard(state, allowed, exec) {
     return
   }
   if (!directNames.has(exec.name)) return 'Delegate or explain takeover first.'
+  if (exec.name === 'ask_user_question' || exec.name === 'skill') return
   turn.counted.add(exec.token)
-  if (++turn.attempts > 5) return 'Pilot: five direct attempts used. Delegate or explain takeover.'
+  if (++turn.attempts > state.policy.direct)
+    return `Pilot: direct limit ${state.policy.direct}. Delegate or explain takeover.`
 }
 function installPilot(runtime, agent, state) {
   const tools = agent.ctx.get('tools'),
@@ -81,6 +96,7 @@ function installPilot(runtime, agent, state) {
   }
   state.refresh = () => {
     clear()
+    if (state.paused) return
     const names = runtime.ctx.tools.getAll(agent).map((t) => t.name)
     if (state.direct) {
       const deny = names.filter((n) => recursive.has(n))
@@ -113,7 +129,7 @@ function installChild(runtime, agent, state) {
   }
   state.off.push(
     tools.guard((exec) => {
-      if (item.stop.signal.aborted) return 'Order cancelled.'
+      if (item.stop.signal.aborted || state.child.signal.aborted) return 'Order cancelled.'
       trackCall(job, exec)
       const denial = guardOperator(job, exec)
       if (!denial && !reads.has(exec.name) && exec.name !== 'structured_output') job.effects = true
@@ -140,18 +156,19 @@ export function apply(ctx, config) {
     ctx.logger?.warn?.('Duet storage unavailable; native mode only.')
     return
   }
-  function ready() {
+  function routes() {
     const providers = ctx.get('llm')?.listProviders()
     const available = (r) =>
       r?.provider && r.model && (!providers || providers.some((p) => p.id === r.provider))
     const pilot = config.pilot?.get(),
       reviewer = config.reviewer?.get()
-    return !!(
-      available(config.operator.get()) &&
-      (!pilot?.model || available(pilot)) &&
-      (!reviewer?.model || available(reviewer))
-    )
+    if ((pilot?.model && !available(pilot)) || (reviewer?.model && !available(reviewer))) return []
+    const candidates = [config.operator.get(), ...(config.backups?.get() ?? [])].filter(available)
+    return candidates
+      .filter((r, i) => candidates.findIndex((x) => x.provider === r.provider && x.model === r.model) === i)
+      .map(model)
   }
+  const ready = () => routes().length > 0
   const enabled = (a) => ({ on: true, off: false, inherit: config.enabled.get() })[ledger.mode(a.id)]
   const runtime = {
     ctx,
@@ -165,6 +182,7 @@ export function apply(ctx, config) {
     circuit: new Circuit(),
     enabled,
     ready,
+    primary: () => routes()[0],
     detach,
     releasePilots,
   }
@@ -245,14 +263,19 @@ export function apply(ctx, config) {
     try {
       if (child) installChild(runtime, agent, state)
       else {
-        if (!ready()) throw Error('Check model providers in Duet settings.')
-        state.operator = model(config.operator.get())
+        state.routes = routes()
+        state.operator = state.routes[0]
+        if (!state.operator) throw Error('Check model providers in Duet settings.')
+        const seconds = config.idleSeconds?.get()
+        state.idleMs = Number.isInteger(seconds) && seconds >= 10 && seconds <= 900 ? seconds * 1000 : 300000
         const reviewer = config.reviewer?.get()
         state.reviewer = reviewer?.model ? model(reviewer) : state.operator
-        installPilot(runtime, agent, state)
+        state.policy = policy(config, ctx.subagents.maxActiveSubagents)
         const selected = config.pilot?.get()
         const previous = agent.model.current()
-        if (selected?.model && previous) {
+        state.paused = sameModel(previous, state.operator) || sameModel(selected, state.operator)
+        installPilot(runtime, agent, state)
+        if (!state.paused && selected?.model && previous) {
           const target = model(selected)
           const matches = (r) =>
             r?.provider === target.provider &&
@@ -281,10 +304,22 @@ export function apply(ctx, config) {
       }
     }
   })
+  ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    const child = running.get(agent)?.child
+    if (child && frame.type === 'chunk') heartbeat(child.job)
+  })
+  ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+    const job = running.get(agent)?.child?.job
+    if (job?.hasBackup && !job.effects && !job.failure && !signal.aborted) {
+      job.fault = modelFault(`${failure.code} ${failure.status ?? ''} ${failure.message}`)
+      if (job.fault) return
+    }
+    return next()
+  })
   ctx.on('session/event', (session, event) => {
     for (const [agent, state] of running) {
       if (agent.session !== session) continue
-      if (event.type === 'turn/start' && !state.child) {
+      if (event.type === 'turn/start' && !state.child && !state.paused) {
         state.record = randomUUID()
         ledger.begin(state.record, agent.id, 'Pilot', agent.model.current(), `Turn ${event.data.turn}`)
       }
@@ -323,10 +358,22 @@ export function apply(ctx, config) {
       if (job.failure) throw Error(job.failure)
       if ([...runtime.quarantine.values()].some((q) => q.repo === item.ws.repo))
         throw Error('Unconfirmed job in this repository.')
-      const writing = ['edit', 'write'].includes(exec.name)
-      if (writing) {
-        const file = exec.arguments.file_path
-        if ((await fingerprintsOf(item.ws)).get(file) !== (item.after ?? item.before).get(file))
+      const targets = writeTargets(job, exec)
+      if (targets.length) {
+        const ws = item.ws
+        if (job.flexible && !item.canExpand()) throw Error('Full Access revoked. Redispatch.')
+        const extra = targets.filter((file) => !ws.files.includes(file))
+        if (extra.length) {
+          locks.extend(item.id, extra.map((file) => 'file:' + join(ws.cwd, file).normalize('NFC').toLowerCase()))
+          const baseline = await preflight({ ...ws, files: extra }, signal)
+          for (const [file, stamp] of baseline) {
+            item.before.set(file, stamp)
+            item.after?.set(file, stamp)
+          }
+          ws.files.push(...extra)
+        }
+        const current = await fingerprintsOf({ ...ws, files: targets })
+        if (targets.some((file) => current.get(file) !== (item.after ?? item.before).get(file)))
           throw Error('Target changed during execution. Inspect first.')
       }
       signal.throwIfAborted()
@@ -347,11 +394,13 @@ export function apply(ctx, config) {
           job.failure = `Unconfirmed background job ${id}. Verify before retrying.`
         }
       }
-      if (writing && !result.isError) {
-        const file = exec.arguments.file_path,
-          after = await fingerprintsOf(item.ws)
+      if (targets.length && !result.isError) {
+        const after = await fingerprintsOf({ ...item.ws, files: targets })
         item.after ??= new Map(item.before)
-        item.after.set(file, after.get(file))
+        for (const file of targets) {
+          if (after.has(file)) item.after.set(file, after.get(file))
+          else item.after.delete(file)
+        }
       }
       return result
     } finally {
@@ -368,12 +417,14 @@ export function apply(ctx, config) {
       observe(job, exec, result)
       return
     }
+    if (state.paused) return
     const { turn } = state
     if (
       !turn.counted.delete(exec.token) &&
       !state.direct &&
       !turn.reviews.size &&
       directNames.has(exec.name) &&
+      !['ask_user_question', 'skill'].includes(exec.name) &&
       result.isError
     )
       turn.attempts++
@@ -388,7 +439,7 @@ export function apply(ctx, config) {
   })
   ctx.on('agent/turn-stopping', ({ agent, signal }) => {
     const state = running.get(agent)
-    if (!state || state.child || state.direct || signal.aborted || !enabled(agent)) return
+    if (!state || state.child || state.direct || state.paused || signal.aborted || !enabled(agent)) return
     const t = state.turn
     const accepted = [...t.history.values()].filter((i) => i.writes && i.decision === 'ACCEPT')
     let text
@@ -421,6 +472,14 @@ export function apply(ctx, config) {
     } else if (!enabled(agent)) releasePilots()
     else if (state.turn.reviews.size && state.turn.reminders > 1)
       throw Error('Duet: Pilot skipped review twice. Stopped without acceptance.')
+    else if (!state.direct && !state.turn.active.size && !state.turn.reviews.size) {
+      const paused =
+        sameModel(modelSelection, state.operator) || sameModel(config.pilot?.get(), state.operator)
+      if (paused !== state.paused) {
+        state.paused = paused
+        state.refresh()
+      }
+    }
     return next()
   })
 }
