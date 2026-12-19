@@ -135,22 +135,52 @@ async function test() {
   assert.deepEqual(a.names(), ['read', 'subagent'])
   a.status('idle')
   await invalid.dispose()
-  let enabled = true
+  let backups = []
+  let enabled = true,
+    strategy = 'balanced'
   const plugin = await c.plugin({
     inject: duet.inject,
     apply(ctx) {
       duet.apply(ctx, {
         enabled: { get: () => enabled },
+        strategy: { get: () => strategy },
         pilot: { get: () => pilot },
         operator: { get: () => operator },
+        backups: { get: () => backups },
+        idleSeconds: { get: () => 10 },
       })
     },
   })
-  a.model.select(operator)
+  for (const [mode, n] of [
+    ['lean', 0],
+    ['save', 2],
+  ]) {
+    strategy = mode
+    a.status('running')
+    for (let i = 0; i < n; i++) assert.equal((await a.call('read')).isError, false)
+    assert.ok((await a.call('read')).isError)
+    a.status('idle')
+  }
+  strategy = 'balanced'
+  runs = 0
+  a.model.select({ ...operator, reasoningEffort: 'high' })
+  a.status('running')
+  assert.equal(a.model.current().model, operator.model)
+  assert.deepEqual(a.names(), ['read', 'subagent'])
+  await a.step()
+  assert.ok(!a.names().includes(label))
+  a.model.select(pilot)
+  await a.step()
+  assert.ok(a.names().includes(label))
+  a.status('idle')
+  const alternate = { provider: 'different', model: operator.model }
+  a.model.select(alternate)
   a.status('running')
   assert.deepEqual(a.model.current(), pilot, 'Use the selected Pilot, not the previous session model')
+  assert.ok(a.names().includes(label))
   a.status('idle')
-  assert.deepEqual(a.model.current(), operator, 'Restore the prior session selection')
+  assert.deepEqual(a.model.current(), alternate, 'Restore the prior session selection')
+  console.log('PASS same model pauses before fixed Pilot selection and resumes without changing preferences')
   a.model.select(pilot)
   for (const event of ['app-boot/config-reload', 'settings/document-updated', null]) {
     a.status('running')
@@ -241,8 +271,16 @@ async function test() {
   await a.stop()
   assert.equal(a.notices.length, 1)
   assert.match(a.notices[0].content[0].text, /duet_review/)
+  a.model.select(operator)
   assert.equal(await a.step(), true)
+  assert.ok(a.names().includes(review))
+  assert.ok((await a.call(label, work)).isError)
   assert.match(text(await a.call(review, verdict(result))), /^ACCEPT/)
+  await a.step()
+  assert.ok(!a.names().includes(label))
+  a.model.select(pilot)
+  await a.step()
+  assert.ok(a.names().includes(label))
   assert.ok((await a.call(review, verdict(result))).isError)
   await a.stop()
   assert.equal(a.notices.length, 1)
@@ -587,6 +625,68 @@ async function test() {
   assert.match(text(await a.call(review, verdict(integrated))), /^ACCEPT/)
   console.log('PASS integration reminder, dependency check and independent acceptance')
   a.end()
+  const fs = require('node:fs/promises')
+  const root = await fs.realpath(require('node:os').tmpdir())
+  const scratch = await fs.mkdtemp(join(root, 'duet-write-'))
+  const file = join(scratch, 'example.js')
+  let writes = 0
+  provide('workingDirectory', { host: () => null, ensure: async () => scratch })
+  const removeWrite = c.tools.register(
+    defineTool({
+      name: 'write',
+      description: 'Fixture writer',
+      host: 'independent',
+      parameters: { file_path: { type: 'string', required: true } },
+      output: { schema: { type: 'string' }, render: () => [{ type: 'text', text: 'written' }] },
+      async execute(args) {
+        assert.equal(args.file_path, 'example.js')
+        await fs.writeFile(file, 'verified', { flag: 'wx' })
+        writes++
+        return 'written'
+      },
+    }),
+  )
+  try {
+    launch = async (spec) => {
+      const child = agent(spec.childId, 1)
+      child.status('running')
+      try {
+        assert.equal(spec.cwd, scratch)
+        assert.equal((await child.call('write', { file_path: 'example.js' })).isError, false)
+      } finally {
+        child.status('idle')
+        await child.dispose()
+      }
+      return complete({ ...submitted, evidence: 'example.js:1 verified' })
+    }
+    const written = unpack(
+      await a.call(label, {
+        ...work,
+        goal: 'create example',
+        plan: 'write example',
+        constraints: 'local only',
+        scope: ['example.js'],
+        requiredTools: ['write'],
+      }),
+    )
+    assert.equal(writes, 1)
+    assert.deepEqual(written.changed, ['example.js'])
+    assert.equal(await fs.readFile(file, 'utf8'), 'verified')
+    await fs.writeFile(file, 'changed before review')
+    const stale = await a.call(review, verdict(written))
+    assert.ok(stale.isError)
+    assert.match(text(stale), /Files changed since submission/)
+    assert.match(text(await a.call(review, verdict(written, 'REWORK'))), /not accepted/)
+    a.end()
+  } finally {
+    removeWrite()
+    assert.equal(await fs.realpath(scratch), scratch)
+    assert.equal(require('node:path').dirname(scratch), root)
+    assert.ok(require('node:path').basename(scratch).startsWith('duet-write-'))
+    await fs.rm(scratch, { recursive: true })
+    c.set('workingDirectory', undefined)
+  }
+  console.log('PASS scoped filesystem write and concurrent modification veto')
   launch = async (spec) => {
     const child = agent(spec.childId, 1)
     child.status('running')
@@ -596,7 +696,7 @@ async function test() {
     return complete({ ...submitted, evidence: 'x'.repeat(2000) })
   }
   const short = unpack(await a.call(label, work))
-  assert.equal(short.evidence.length, 900)
+  assert.equal(short.evidence.length, 300)
   assert.equal(short.moreEvidence, true)
   const full = await a.call('duet_evidence', { orderId: short.orderId })
   assert.equal(JSON.parse(text(full)).evidence.length, 2000)
@@ -605,8 +705,137 @@ async function test() {
   assert.match(missing.reason, /missing/)
   await reject(missing)
   console.log('PASS on-demand evidence and missing tool preflight')
-  runs = 2
+  runs = 0
   a.end()
+  a.status('idle')
+  backups = [operator, pilot, { provider: 'third', model: 'reserve' }, { provider: 'fourth', model: 'last' }]
+  a.status('running')
+  const seen = []
+  const okBackup = async (spec) => {
+    const child = agent(spec.childId, 1)
+    child.model.select(spec.agentOptions)
+    child.status('running')
+    try {
+      await child.step()
+      await child.call('read')
+    } finally {
+      child.status('idle')
+      await child.dispose()
+    }
+    return complete(submitted)
+  }
+  launch = async (spec) => {
+    seen.push(spec.agentOptions.model)
+    if (seen.length === 1)
+      return { result: Promise.resolve({ stopReason: 'error', diagnostic: '429 quota exhausted' }) }
+    if (seen.length === 2) throw Error('ECONNREFUSED')
+    return okBackup(spec)
+  }
+  const switched = unpack(await a.call(label, work))
+  assert.deepEqual(seen, ['flash', 'reserve', 'last'])
+  assert.deepEqual(
+    switched.switches.map((s) => s.reason),
+    ['quota', 'unavailable'],
+  )
+  assert.match(text(await a.call(review, verdict(switched))), /^ACCEPT/)
+  a.end()
+  console.log('PASS ordered model failover, deduplication and acceptance')
+  const realNow = Date.now
+  const events = []
+  launch = async (spec) => {
+    events.push(spec.agentOptions.model)
+    if (events.length > 1) return okBackup(spec)
+    const end = Promise.withResolvers()
+    Date.now = () => realNow() + 11000
+    return {
+      result: end.promise,
+      async dispose() {
+        events.push('disposed')
+        Date.now = realNow
+        end.resolve({ stopReason: 'aborted' })
+      },
+    }
+  }
+  try {
+    const stalled = unpack(await a.call(label, work))
+    assert.deepEqual(events, ['flash', 'disposed', 'reserve'])
+    assert.equal(stalled.switches[0].reason, 'timeout')
+    assert.match(text(await a.call(review, verdict(stalled))), /^ACCEPT/)
+    a.end()
+  } finally {
+    Date.now = realNow
+  }
+  console.log('PASS idle watchdog disposes old activation before backup')
+  let starts = 0
+  launch = async (spec) => {
+    starts++
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    try {
+      assert.equal((await child.call('bash', { command: 'check' })).isError, false)
+    } finally {
+      child.status('idle')
+      await child.dispose()
+    }
+    return { result: Promise.resolve({ stopReason: 'error', diagnostic: 'quota exhausted' }) }
+  }
+  await reject(unpack(await a.call(label, { ...work, scope: ['one.js'] })))
+  assert.equal(starts, 1)
+  a.end()
+  assert.equal(runs, 2, 'one evidence read per successful backup')
+  console.log('PASS no model switch after command effects')
+  for (const [diagnostic, expected] of [
+    ['quota exceeded', 3],
+    ['permission denied', 1],
+  ]) {
+    let calls = 0
+    launch = async () => {
+      calls++
+      return { result: Promise.resolve({ stopReason: 'error', diagnostic }) }
+    }
+    await reject(unpack(await a.call(label, work)))
+    assert.equal(calls, expected)
+    if (expected === 3) assert.ok((await a.call(label, work)).isError)
+    a.end()
+  }
+  console.log('PASS exhausted routes stop dispatch; permission denial never switches')
+  let attempts = 0,
+    elapsedAtStop = 0
+  launch = async (spec) => {
+    attempts++
+    const end = Promise.withResolvers()
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    Date.now = () => realNow() + 11000
+    c.emit(scopeTarget(child), 'agent/assistant-stream', { agent: child, frame: { type: 'chunk' } })
+    const tick = setTimeout(() => {
+      Date.now = () => realNow() + 22000
+    }, 1200)
+    return {
+      result: end.promise,
+      async dispose() {
+        clearTimeout(tick)
+        elapsedAtStop = Date.now() - realNow()
+        Date.now = realNow
+        child.status('idle')
+        await child.dispose()
+        end.resolve({ stopReason: 'aborted' })
+        throw Error('unconfirmed shutdown')
+      },
+    }
+  }
+  try {
+    const failure = unpack(await a.call(label, work))
+    assert.ok(elapsedAtStop > 20000)
+    assert.match(failure.reason, /shutdown/)
+    assert.equal(attempts, 1)
+    await reject(failure)
+    a.end()
+  } finally {
+    Date.now = realNow
+  }
+  console.log('PASS stream heartbeat and failed shutdown prevent premature fallback')
+  const beforeCleanup = runs
   for (const disable of [false, true]) {
     const started = Promise.withResolvers(),
       ended = Promise.withResolvers()
@@ -654,6 +883,7 @@ async function test() {
   a.model.select(operator)
   assert.equal(await a.step(), true)
   assert.deepEqual(a.model.current(), operator)
+  assert.ok(!a.names().includes(label))
   a.status('idle')
   assert.ok(a.names().includes('read'))
   assert.ok(!a.names().includes(label))
@@ -661,7 +891,7 @@ async function test() {
   await plugin.dispose()
   assert.ok(!a.names().includes(label))
   await a.call('read')
-  assert.equal(runs, 3)
+  assert.equal(runs, beforeCleanup + 1)
   await a.dispose()
   await other.dispose()
   console.log('PASS abort, model drift, idle restoration and plugin disposal')

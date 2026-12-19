@@ -56,6 +56,20 @@ function conflicts(a, b) {
   return false
 }
 
+export function policy(config, hostLimit) {
+  const strategy = config.strategy?.get()
+  const mode = ['balanced', 'save', 'lean'].includes(strategy) ? strategy : 'save'
+  const host = Number.isSafeInteger(hostLimit) && hostLimit > 0 ? hostLimit : 5
+  const requested = config.parallel?.get()
+  const parallel = Number.isSafeInteger(requested) && requested > 0 ? requested : 5
+  return {
+    mode,
+    host,
+    parallel,
+    limit: Math.min(host, parallel),
+    direct: { balanced: 5, save: 2, lean: 0 }[mode],
+  }
+}
 export function newTurn() {
   return {
     active: new Map(),
@@ -71,8 +85,8 @@ export function newTurn() {
   }
 }
 
-export function reserve(turn, order, id) {
-  if (turn.active.size >= 5) throw Error('Duet: limit 5. Wait for an available slot.')
+export function reserve(turn, order, id, limit = 5) {
+  if (turn.active.size >= limit) throw Error(`Duet: limit ${limit}. Wait for an available slot.`)
   if (turn.reviews.size) throw Error('Duet: review outstanding reports before dispatch.')
   const dependencies = order.dependsOn ?? []
   if (dependencies.some((key) => turn.history.get(key)?.decision !== 'ACCEPT')) {
@@ -113,6 +127,31 @@ export function invalidate(turn, key, version) {
   return stale
 }
 
+export function sameModel(a, b) {
+  return !!a?.model && a.model === b?.model && a.provider === b.provider
+}
+
+export function modelFault(message = '') {
+  if (
+    /sandbox|permission denied|approval|cancelled|canceled|aborted|context length|content filter/i.test(
+      message,
+    )
+  )
+    return
+  if (
+    /quota|insufficient[_ ](?:balance|funds|credits)|billing|credit balance|usage limit|额度|欠费|余额不足|\b402\b/i.test(
+      message,
+    )
+  )
+    return 'quota'
+  if (/\b(?:408|504|ETIMEDOUT)\b|timeout|timed out|超时/i.test(message)) return 'timeout'
+  if (
+    /\b(?:401|429|5\d\d|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH)\b|rate[ _-]?limit|unavailable|network|fetch failed|connection (?:error|failed|refused|reset|closed)|(?:model|provider).*?(?:not found|does not exist|offline|not registered)|unknown (?:provider|model)|限流|不可用|网络错误/i.test(
+      message,
+    )
+  )
+    return 'unavailable'
+}
 export function transient(message) {
   if (
     /quota|insufficient|billing|balance|exhausted|permission|denied|unauthorized|model not found|额度|欠费/i.test(
@@ -137,7 +176,8 @@ export class Circuit {
     for (let n = 0; ; n++) {
       signal.throwIfAborted()
       let ms
-      while ((ms = (this.until.get(provider) ?? 0) - this.clock()) > 0) await this.delay(ms, undefined, { signal })
+      while ((ms = (this.until.get(provider) ?? 0) - this.clock()) > 0)
+        await this.delay(ms, undefined, { signal })
       signal.throwIfAborted()
       let result
       try {
@@ -146,7 +186,8 @@ export class Circuit {
         result = { stopReason: 'error', diagnostic: String(error).slice(0, 500) }
       }
       signal.throwIfAborted()
-      if (result?.stopReason !== 'error' || !transient(result.diagnostic ?? '')) return result
+      if (job.hasBackup || result?.stopReason !== 'error' || !transient(result.diagnostic ?? ''))
+        return result
       this.until.set(provider, Math.max(this.until.get(provider) ?? 0, this.clock() + 1000 * 2 ** n))
       if (n >= 2 || job.effects || job.failure) return result
       job.retries = n + 1
@@ -163,7 +204,7 @@ export function watch(job, now = Date.now()) {
   const age = now - job.started
   if (age >= 1_800_000) return 'Task deadline reached.'
   if (idle >= 180_000) job.checking = true
-  if (idle >= 300_000 && !job.longRunning) return 'No progress for five minutes.'
+  if (idle >= (job.idleMs ?? 300_000) && !job.longRunning) return 'No progress before idle timeout.'
 }
 export function trackCall(job, exec) {
   const signature = createHash('sha256')
