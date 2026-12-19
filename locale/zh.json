@@ -1,1 +1,1 @@
-{"meta":{"title":"Duet","description":"Pilot 跟随会话模型，Operator 并行执行，Reviewer 独立只读审查。默认关闭。可按会话切换，在左栏查看本机记录和用量。"}}
+{"meta":{"title":"Duet","description":"在设置中选择主模型和副模型。主模型决策和验收，副模型执行并返回摘要。在输入框切换协作，左栏查看用量。"}}
