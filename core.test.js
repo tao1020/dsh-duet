@@ -9,7 +9,16 @@ import { Ledger, excerpt, usageOf } from './ledger.js'
 import { workspace, preflight } from './workspace.js'
 import { dashboard, register } from './dashboard.js'
 import { prepare, guardOperator, observe } from './protocol.js'
-import { Readable } from 'node:stream'
+
+test('nested review summaries preserve findings without forwarding full logs', async () => {
+  const { briefReport } = await import('./protocol.js')
+  const full = { evidence: 'x'.repeat(8000), reason: 'r'.repeat(1000), finding: 'MAJOR' }
+  const brief = briefReport({ ...full, independent: [full, full] })
+  assert.ok(JSON.stringify(brief).length < 3200)
+  assert.equal(brief.independent[0].finding, 'MAJOR')
+  assert.equal(brief.independent[0].moreEvidence, true)
+  assert.equal(full.evidence.length, 8000)
+})
 const signal = new AbortController().signal
 async function temporary(t, prefix) {
   const dir = await realpath(tmpdir()),
@@ -61,43 +70,38 @@ test('dashboard: local authenticated owner only, stale updates rejected, indepen
       running: new Map(),
       pending: new Map(),
       enabled: (a) => ledger.mode(a.id) === 'on',
+      ready: () => true,
       releasePilots() {},
     }
-  const config = { operator: { get: () => ({ provider: 'demo', model: 'model' }) }, enabled: { get: () => true } }
+  const config = {
+    operator: { get: () => ({ provider: 'demo', model: 'model' }) },
+    enabled: { get: () => true },
+  }
   const req = { action: 'mode', session: 'a', previous: 'inherit', mode: 'on' }
   let handler
-  register(
-    {
-      getOrigin: () => 'http://127.0.0.1:1234',
-      register: (route) => {
-        assert.equal(route.auth, 'required')
-        handler = route.handler
+  const connection = {
+    rpc: {
+      handle(path, callback) {
+        assert.equal(path, '/dsh-duet')
+        handler = callback
       },
     },
-    runtime,
-    config,
-  )
-  async function send(origin, kind) {
-    const input = Readable.from([Buffer.from(JSON.stringify(req))])
-    input.method = 'POST'
-    input.socket = { remoteAddress: '127.0.0.1' }
-    input.headers = { origin, host: '127.0.0.1:1234', 'content-type': 'application/json' }
-    const output = {
-      statusCode: 200,
-      setHeader() {},
-      end(text) {
-        this.body = JSON.parse(text)
-      },
-    }
-    await handler(input, output, { principal: { kind } })
-    return output
   }
-  assert.equal((await send('https://other.invalid', 'owner')).statusCode, 403)
-  assert.equal((await send('http://127.0.0.1:1234', 'guest')).statusCode, 403)
-  const accepted = await send('http://127.0.0.1:1234', 'owner')
-  assert.equal(accepted.body.enabled, true)
-  assert.equal(accepted.body.global, true)
-  assert.equal((await send('http://127.0.0.1:1234', 'owner')).statusCode, 400)
+  register(connection, runtime, config)
+  const send = (kind = 'owner') => handler('api', req, signal, { principal: { kind } })
+  assert.equal((await send('guest')).error.code, 'forbidden')
+  connection.allowsRemoteAuthorities = true
+  assert.equal((await send()).error.code, 'forbidden')
+  connection.allowsRemoteAuthorities = false
+  runtime.ready = () => false
+  assert.equal((await send()).error.code, 'models')
+  runtime.ready = () => true
+  assert.equal((await send()).value.enabled, true)
+  assert.equal((await send()).error.code, 'stale')
+  req.previous = 'on'
+  req.action = 'stop'
+  config.enabled.get = () => false
+  assert.equal((await send()).value.mode, 'inherit')
   assert.equal(dashboard(runtime, config, { action: 'status', session: 'b' }).enabled, false)
   ledger.close()
 })

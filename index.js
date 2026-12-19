@@ -31,9 +31,17 @@ export const Config = z.object({
   reviewer: selection(),
 })
 export const inject = ['settings', 'tools', 'subagents']
-const recursive = new Set(['subagent', 'subagent_fork', 'workflow', 'send_message', 'wait_agent', 'list_agents'])
+const recursive = new Set([
+  'subagent',
+  'subagent_fork',
+  'workflow',
+  'send_message',
+  'wait_agent',
+  'list_agents',
+])
 function model(route) {
-  if (!route?.provider?.trim() || !route.model?.trim()) throw Error('Duet: select an Operator model in settings.')
+  if (!route?.provider?.trim() || !route.model?.trim())
+    throw Error('Duet: select an Operator model in settings.')
   return {
     provider: route.provider,
     model: route.model,
@@ -43,7 +51,9 @@ function model(route) {
 function pilotGuard(state, allowed, exec) {
   const { turn } = state
   if (state.direct)
-    return recursive.has(exec.name) || exec.name.startsWith('duet_') ? 'Pilot must execute personally.' : undefined
+    return recursive.has(exec.name) || exec.name.startsWith('duet_')
+      ? 'Pilot must execute personally.'
+      : undefined
   let original = exec.definition
   while (original?.origin) original = original.origin
   if (allowed.some((tool) => tool.name === exec.name && original === tool)) return
@@ -53,7 +63,8 @@ function pilotGuard(state, allowed, exec) {
     if (!item || !reads.has(exec.name) || exec.name === 'skill')
       return 'Select duet_verify or review outstanding orders first.'
     item.attempts = (item.attempts ?? 0) + 1
-    if (item.attempts > (item.high ? 10 : 3) + (item.extra ?? 0)) return 'Pilot verification budget exhausted.'
+    if (item.attempts > (item.high ? 10 : 3) + (item.extra ?? 0))
+      return 'Pilot verification budget exhausted.'
     turn.verification.set(exec.token, item)
     return
   }
@@ -129,6 +140,18 @@ export function apply(ctx, config) {
     ctx.logger?.warn?.('Duet storage unavailable; native mode only.')
     return
   }
+  function ready() {
+    const providers = ctx.get('llm')?.listProviders()
+    const available = (r) =>
+      r?.provider && r.model && (!providers || providers.some((p) => p.id === r.provider))
+    const pilot = config.pilot?.get(),
+      reviewer = config.reviewer?.get()
+    return !!(
+      available(config.operator.get()) &&
+      (!pilot?.model || available(pilot)) &&
+      (!reviewer?.model || available(reviewer))
+    )
+  }
   const enabled = (a) => ({ on: true, off: false, inherit: config.enabled.get() })[ledger.mode(a.id)]
   const runtime = {
     ctx,
@@ -141,10 +164,13 @@ export function apply(ctx, config) {
     orders: new Set(),
     circuit: new Circuit(),
     enabled,
+    ready,
     detach,
     releasePilots,
   }
-  ctx.inject(['webServer'], (scope) => scope.effect(() => register(scope.webServer, runtime, config)))
+  ctx.inject(['connection', 'webServer'], (scope) => {
+    register(scope.connection, runtime, config)
+  })
   ctx.effect(() => {
     const timer = setInterval(() => {
       try {
@@ -209,17 +235,41 @@ export function apply(ctx, config) {
     if (running.has(agent)) return
     const child = pending.get(agent.id)
     const { origin, delegationDepth } = agent.session.header
-    if (!child && (origin === 'subagent' || delegationDepth || agent.options.subagentDepth || !enabled(agent)))
+    if (
+      !child &&
+      (origin === 'subagent' || delegationDepth || agent.options.subagentDepth || !enabled(agent))
+    )
       return
     const state = { child, off: [], stop: new AbortController(), turn: newTurn(), files: new Map() }
     running.set(agent, state)
     try {
       if (child) installChild(runtime, agent, state)
       else {
+        if (!ready()) throw Error('Check model providers in Duet settings.')
         state.operator = model(config.operator.get())
         const reviewer = config.reviewer?.get()
         state.reviewer = reviewer?.model ? model(reviewer) : state.operator
         installPilot(runtime, agent, state)
+        const selected = config.pilot?.get()
+        const previous = agent.model.current()
+        if (selected?.model && previous) {
+          const target = model(selected)
+          const matches = (r) =>
+            r?.provider === target.provider &&
+            r.model === target.model &&
+            (r.reasoningEffort || '') === (target.reasoningEffort || '')
+          if (!matches(previous)) {
+            agent.model.select(target)
+            state.off.push(() => {
+              if (!matches(agent.model.current())) return
+              try {
+                agent.model.select(previous)
+              } catch (error) {
+                ctx.logger?.warn?.('Duet: session model restore failed: ' + String(error))
+              }
+            })
+          }
+        }
       }
     } catch (error) {
       if (child) {

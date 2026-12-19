@@ -6,20 +6,26 @@ window.__ModuleLoader__.load({
     const zh = {
       active: '已启用',
       inactive: '已关闭',
-      enable: '保存时启用 Duet',
-      pilot: '决策和验收',
-      operator: '按方案执行并提交证据',
-      disable: '关闭全局协作',
-      disableFailed: '未确认关闭，请检查上方状态并重试。',
+      enable: '默认开启协作',
+      pilot: '主模型 · 决策与验收',
+      pair: '使用推荐组合',
+      retry: '重试',
+      setup: '待配置',
+      guide: '设置 → Duet',
+      missingState: '不可用 · 点按关闭',
+      next: '下轮开启',
+      forbidden: '仅限本机所有者连接。',
+      stale: '状态已变化，点击重新读取。',
+      operator: '副模型 · 执行与取证',
       scope:
-        'Pilot 跟随当前会话的模型和推理强度。全局默认值在下次从空闲启动时生效，不覆盖会话选择。派单可能将任务材料交给另一家模型服务商。',
-      exit: '关闭后停止新派单，等待在途任务结束。要立即停止协作，请用输入框旁的停止协作按钮。',
+        '主模型直接回答简单问题，副模型处理批量阅读、修改和测试。下次从空闲启动时生效。派单内容可能发送给另一家服务商。',
+      exit: '全局关闭会等待在途任务结束。会话开关只影响当前会话，关闭时请求取消在途任务。',
       reviewer: '独立只读审查',
-      reuse: 'Reviewer 使用 Operator 模型和推理强度',
+      reuse: '独立审查复用副模型',
       inherit: '跟随全局',
       on: '开启',
       off: '关闭',
-      toggleHelp: '点一下在开启/关闭之间切换；跟随全局的默认值仍可在设置里改。',
+      toggleHelp: '仅切换本会话。关闭会请求取消在途派单。',
       stop: '立即停止协作',
       draining: '退出中',
       check: '只读自检',
@@ -56,7 +62,7 @@ window.__ModuleLoader__.load({
       saved: '设置已保存',
       failed: '保存失败，请放弃更改后重试。',
       unavailable: '当前不可用',
-      missing: '请检查 Operator 和独立 Reviewer 的模型与推理强度。',
+      missing: '请到设置 → Duet 选择可用的模型和推理强度。',
       readonly: '此连接无法修改设置。',
       tools: '可见工具',
       locks: '资源锁',
@@ -75,20 +81,26 @@ window.__ModuleLoader__.load({
     const en = {
       active: 'On',
       inactive: 'Off',
-      enable: 'Enable Duet on save',
-      pilot: 'Decisions and review',
-      operator: 'Execution and evidence',
-      disable: 'Turn off global default',
-      disableFailed: 'Could not confirm shutdown. Check the status above and retry.',
-      exit: 'Disabling waits for active orders. Use Stop collaboration in the composer to cancel instead.',
+      enable: 'Enable by default',
+      pilot: 'Primary · Decisions and review',
+      pair: 'Use suggested pair',
+      retry: 'Retry',
+      setup: 'Setup',
+      guide: 'Settings → Duet',
+      missingState: 'Unavailable · Disable',
+      next: 'Next turn',
+      forbidden: 'Local owner connection required.',
+      stale: 'State changed. Click to reload.',
+      operator: 'Secondary · Execution and evidence',
+      exit: 'Global shutdown drains orders. Turning off a session requests cancellation of its orders.',
       scope:
-        'Pilot follows the session model and effort. Defaults apply on the next start from idle unless overridden. Other providers may receive order data.',
+        'The primary handles simple requests; the secondary handles bulk reads, edits and tests. Applies on next idle start. Other providers may receive task data.',
       reviewer: 'Independent read-only review',
       reuse: 'Use Operator model and effort for Reviewer',
       inherit: 'Global',
       on: 'On',
       off: 'Off',
-      toggleHelp: 'Click to toggle on/off; the global default stays configurable in Settings.',
+      toggleHelp: 'Toggle this session. Turning off cancels active orders.',
       stop: 'Stop collaboration now',
       draining: 'Draining',
       check: 'Read-only check',
@@ -126,7 +138,7 @@ window.__ModuleLoader__.load({
       saved: 'Settings saved',
       failed: 'Save failed. Discard changes and try again.',
       unavailable: 'Unavailable',
-      missing: 'Check the Operator and separate Reviewer selections.',
+      missing: 'Check model and effort selections in Settings → Duet.',
       readonly: 'Read-only connection.',
       tools: 'Visible tools',
       locks: 'Resource locks',
@@ -157,7 +169,7 @@ window.__ModuleLoader__.load({
       @media(pointer:coarse){.duet-settings :is(select,button,.toggle){min-height:3rem;font-size:1rem}}`
     const key = (route) => (route?.model ? JSON.stringify([route.provider, route.model]) : '')
     return {
-      inject: ['slots', 'locale', 'configForms', 'remote', 'remote.models'],
+      inject: ['slots', 'locale', 'configForms', 'remote', 'remote.models', 'connection'],
       apply(ctx) {
         ctx.effect(() => ctx.locale.register(ns, { zh, en }))
         const t = ctx.locale.bind(ns)
@@ -190,6 +202,7 @@ window.__ModuleLoader__.load({
           useEffect(() => {
             const changed = () => refresh((n) => n + 1)
             const off = ctx.remote.$on('llm/adapters-updated', changed)
+            const models = ctx.remote.$on('llm/models-updated', changed)
             const reset = ctx.on('connection/reset', () => {
               setEdit(null)
               setNotice('')
@@ -197,6 +210,7 @@ window.__ModuleLoader__.load({
             })
             return () => {
               off()
+              models()
               reset()
             }
           }, [])
@@ -210,12 +224,18 @@ window.__ModuleLoader__.load({
               const route = { provider: group.id, model: m.id, reasoningEffort: '' }
               entries.set(key(route), { route, efforts: m.reasoning?.efforts ?? [] })
             }
+          const options = [...entries.values()]
+          const primary = options.find(
+            ({ route: r }) => r.provider === 'openai-codex' && r.model === 'gpt-6.3-astra',
+          )
+          const secondary = options.find(({ route: r }) => r.model === 'loop/deepseek-v4-flash')
+          const follow = { provider: '', model: '', reasoningEffort: '' }
           const locked = saving || !source.writable
           function change(patch) {
             setNotice('')
             setEdit({ revision: edit?.revision ?? source.revision, value: { ...value, ...patch } })
           }
-          function role(field, title) {
+          function role(field) {
             const route = value[field] ?? {}
             const picked = entries.get(key(route))
             const efforts = picked?.efforts ?? []
@@ -223,7 +243,7 @@ window.__ModuleLoader__.load({
             return h(
               'fieldset',
               { disabled: locked },
-              h('legend', null, title, ' · ', t(field)),
+              h('legend', null, t(field)),
               h(
                 'div',
                 { className: 'fields' },
@@ -238,10 +258,14 @@ window.__ModuleLoader__.load({
                       name: field,
                       value: key(route),
                       disabled: !groups.length,
-                      required: value.enabled,
-                      onChange: (e) => change({ [field]: entries.get(e.target.value).route }),
+                      required: value.enabled && field !== 'pilot',
+                      onChange: (e) => change({ [field]: entries.get(e.target.value)?.route ?? follow }),
                     },
-                    h('option', { value: '', disabled: true }, t('choose')),
+                    h(
+                      'option',
+                      { value: '', disabled: field !== 'pilot' },
+                      t(field === 'pilot' ? 'session' : 'choose'),
+                    ),
                     !picked &&
                       route.model &&
                       h(
@@ -290,39 +314,28 @@ window.__ModuleLoader__.load({
               ),
             )
           }
-          async function disable() {
-            if (locked) return
-            setSaving(true)
-            try {
-              if (!(await form.set('enabled', false)) || snapshot().value?.enabled !== false)
-                throw Error('not disabled')
-              setEdit(null)
-              setNotice('saved')
-            } catch {
-              setNotice('disableFailed')
-            } finally {
-              setSaving(false)
-            }
-          }
           async function save(event) {
             event.preventDefault()
             if (locked || !edit) return
-            if (value.enabled || value.operator?.model)
-              for (const field of value.reviewer?.model ? ['operator', 'reviewer'] : ['operator']) {
-                const route = value[field],
-                  entry = entries.get(key(route))
-                if (
-                  !entry ||
-                  (route.reasoningEffort && !entry.efforts.some((e) => e.id === route.reasoningEffort))
-                ) {
-                  setNotice('missing')
-                  event.currentTarget.elements.namedItem(field)?.focus()
-                  return
-                }
+            const roles = ['pilot', 'operator', 'reviewer']
+            const onlyDisable =
+              !value.enabled && source.value.enabled && roles.every((k) => value[k] === source.value[k])
+            for (const field of onlyDisable ? [] : roles) {
+              if (field !== 'operator' && !value[field]?.model) continue
+              const route = value[field],
+                entry = entries.get(key(route))
+              if (
+                !entry ||
+                (route.reasoningEffort && !entry.efforts.some((e) => e.id === route.reasoningEffort))
+              ) {
+                setNotice('missing')
+                event.currentTarget.elements.namedItem(field)?.focus()
+                return
               }
+            }
             setSaving(true)
             try {
-              const ops = ['operator', 'reviewer', 'enabled'].map((field) => ({
+              const ops = (onlyDisable ? ['enabled'] : [...roles, 'enabled']).map((field) => ({
                 op: 'set',
                 path: [field],
                 value: value[field] ?? {},
@@ -344,41 +357,54 @@ window.__ModuleLoader__.load({
             h(
               'div',
               { className: 'row spread' },
+              h('h2', { id: id + '-title' }, 'Duet'),
               h(
-                'h2',
-                { id: id + '-title' },
-                'Duet · Strict Pilot · ',
-                t(source.value.enabled ? 'active' : 'inactive'),
+                'div',
+                { className: 'row toggle' },
+                h('input', {
+                  id,
+                  name: 'enabled',
+                  type: 'checkbox',
+                  checked: value.enabled,
+                  disabled: locked,
+                  onChange: (e) => change({ enabled: e.target.checked }),
+                }),
+                h('label', { htmlFor: id }, t('enable')),
               ),
-              source.value.enabled
-                ? h(
-                    'button',
-                    { type: 'button', disabled: locked, onClick: disable, 'aria-describedby': id + '-exit' },
-                    t('disable'),
-                  )
-                : h(
-                    'div',
-                    { className: 'row toggle' },
-                    h('input', {
-                      id,
-                      name: 'enabled',
-                      type: 'checkbox',
-                      checked: value.enabled,
-                      disabled: locked,
-                      onChange: (e) => change({ enabled: e.target.checked }),
-                    }),
-                    h('label', { htmlFor: id }, t('enable')),
-                  ),
             ),
             source.value.enabled && h('p', { id: id + '-exit', className: 'quiet' }, t('exit')),
-            h('p', { role: 'alert' }, !saving && notice === 'disableFailed' ? t(notice) : ''),
             h('p', { className: 'quiet' }, t('scope')),
             !source.writable && h('p', null, t('readonly')),
             !catalog && h('progress', { 'aria-label': t('loading') }),
             catalog?.error && h('p', { role: 'alert' }, catalog.error),
             catalog?.failures?.length > 0 &&
               h('p', { role: 'status' }, t('partial'), catalog.failures.map((f) => f.name).join(', ')),
-            role('operator', 'Operator'),
+            primary &&
+              secondary &&
+              h(
+                'div',
+                { className: 'row' },
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    disabled: locked,
+                    onClick: () =>
+                      change({
+                        pilot: primary.route,
+                        operator: secondary.route,
+                        reviewer: follow,
+                      }),
+                  },
+                  t('pair'),
+                ),
+                h('span', { className: 'quiet' }, 'GPT-6.3 Astra + Loop DeepSeek V4 Flash'),
+              ),
+            role('pilot'),
+            role('operator'),
+            key(value.pilot) &&
+              key(value.pilot) === key(value.operator) &&
+              h('p', { role: 'status' }, t('same')),
             h(
               'label',
               { className: 'row' },
@@ -396,7 +422,7 @@ window.__ModuleLoader__.load({
               }),
               t('reuse'),
             ),
-            value.reviewer?.model && role('reviewer', 'Reviewer'),
+            value.reviewer?.model && role('reviewer'),
             h(
               'div',
               { className: 'row' },
@@ -413,26 +439,21 @@ window.__ModuleLoader__.load({
                 },
                 t('reset'),
               ),
-              h('button', { type: 'button', disabled: saving, onClick: () => refresh((n) => n + 1) }, t('reload')),
+              catalog?.error || catalog?.failures?.length || !groups.length
+                ? h(
+                    'button',
+                    { type: 'button', disabled: saving, onClick: () => refresh((n) => n + 1) },
+                    t('reload'),
+                  )
+                : null,
             ),
-            h(
-              'p',
-              { role: 'status' },
-              saving ? t('loading') : notice && notice !== 'disableFailed' ? t(notice) : '',
-            ),
+            h('p', { role: 'status' }, saving ? t('loading') : notice ? t(notice) : ''),
           )
         }
         async function request(payload) {
-          const response = await fetch('/dsh-duet/api', {
-            method: 'POST',
-            headers: { 'content-type': 'application/json' },
-            body: JSON.stringify(payload),
-            signal: AbortSignal.timeout(8000),
-            mode: 'same-origin',
-            redirect: 'error',
-          })
-          if (!response.ok) throw Error(t('error'))
-          return response.json()
+          const result = await ctx.connection.rpc.call('/dsh-duet', 'api', payload, AbortSignal.timeout(8000))
+          if (!result.ok) throw Error(result.error.code)
+          return result.value
         }
         const route = (r) =>
           r?.model ? [r.provider, r.model, r.reasoningEffort].filter(Boolean).join(' / ') : t('unknown')
@@ -453,15 +474,30 @@ window.__ModuleLoader__.load({
                 set(reply)
                 fail(false)
               }
-            } catch {
-              if (seq.current === token) fail(true)
+            } catch (err) {
+              if (seq.current === token)
+                fail(
+                  err.message === 'models'
+                    ? 'missing'
+                    : ['forbidden', 'stale'].includes(err.message)
+                      ? err.message
+                      : 'error',
+                )
             } finally {
               if (seq.current === token) lock(false)
             }
           }
           useEffect(() => {
+            fail(false)
             if (sessionId && !child) load()
+            const reload = () => {
+              if (sessionId && !child) load()
+            }
+            const reset = ctx.on('connection/reset', reload)
+            const off = ctx.remote.$on('llm/adapters-updated', reload)
             return () => {
+              reset()
+              off()
               seq.current++
             }
           }, [sessionId, source.revision, running, child])
@@ -472,59 +508,61 @@ window.__ModuleLoader__.load({
           }, [state, busy, error, sessionId])
           if (!sessionId || child) return null
           const current = state?.session === sessionId ? state : null
-          const mode = current?.mode ?? 'inherit'
-          const globalOn = typeof current?.global === 'boolean' ? current.global : false
-          const on = current ? (mode === 'inherit' ? globalOn : mode === 'on') : false
-          const label = current ? (current.draining ? t('draining') : t(mode === 'inherit' ? 'inherit' : mode === 'on' ? 'on' : 'off')) : '…'
-          const nextMode = mode === 'inherit' ? (globalOn ? 'off' : 'on') : ((mode === 'on') === globalOn ? (globalOn ? 'off' : 'on') : 'inherit')
-          const title = `Pilot: ${current?.pilot ? route(current.pilot) : t('session')}\nOperator: ${route(current?.operator)}\nReviewer: ${route(current?.reviewer)}\n${t('inherit')}: ${globalOn ? t('on') : t('off')}`
+          const on = !!current?.enabled
+          const setup = current && !current.ready && !current.active
+          const label =
+            error === 'missing'
+              ? t('guide')
+              : error
+                ? t('retry')
+                : !current || busy
+                  ? '…'
+                  : setup
+                    ? t(on ? 'missingState' : 'setup')
+                    : current.draining
+                      ? t('draining')
+                      : on && running && !current.active
+                        ? t('next')
+                        : t(on ? 'on' : 'off')
+          const title = error
+            ? t(error)
+            : setup
+              ? t('missing')
+              : [
+                  t('pilot') + ': ' + (current?.pilot?.model ? route(current.pilot) : t('session')),
+                  t('operator') + ': ' + route(current?.operator),
+                  current?.mode === 'inherit' ? t('inherit') : t(on ? 'on' : 'off'),
+                  t('toggleHelp'),
+                ].join('\n')
+          function toggle() {
+            if (setup && !error && !on) return fail('missing')
+            if (error) return load()
+            const mode = current.global === !on ? 'inherit' : on ? 'off' : 'on'
+            return load(on ? 'stop' : 'mode', mode)
+          }
           return h(
             'span',
             { className: 'duet-switch', title },
             h(
               'style',
               null,
-              `.duet-switch{display:inline-flex;align-items:center;gap:.3rem;font-size:.78rem;white-space:nowrap}.duet-switch button{font:inherit;color:inherit;appearance:none;background:var(--dsw-alias-bg-base);border:1px solid var(--dsw-alias-border-l2,currentColor);border-radius:.45rem;min-height:1.5rem;padding:0 .45rem;line-height:1.2;cursor:pointer}.duet-toggle{display:inline-flex;align-items:center;justify-content:center;width:1.75rem;height:1.75rem;min-height:0;padding:0;box-sizing:border-box;color:var(--dsw-alias-label-secondary,#6b7280);background:transparent;transition:color .15s,border-color .15s,background-color .15s}.duet-toggle:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover,#8881)}.duet-toggle svg{display:block;width:1.05rem;height:1.05rem}.duet-toggle[aria-pressed=true]{color:var(--dsw-alias-state-business-primary,#4c8bf5);border-color:var(--dsw-alias-state-business-primary,#4c8bf5);background:color-mix(in srgb,var(--dsw-alias-state-business-primary,#4c8bf5) 10%,transparent)}.duet-switch button:disabled{opacity:.55;cursor:default}.duet-switch button:focus-visible{outline:2px solid var(--dsw-alias-state-business-primary,#4c8bf5);outline-offset:2px}`,
+              '.duet-switch{display:inline-flex}.duet-toggle{font:inherit;font-size:.78rem;white-space:nowrap;line-height:1.3;padding:.24rem .6rem;color:var(--dsw-alias-label-secondary);border-radius:2rem;border:1px solid var(--dsw-alias-border-l2,currentColor);background:transparent;cursor:pointer}' +
+                '.duet-toggle[aria-pressed=true]{color:var(--dsw-alias-state-business-primary);border-color:currentColor;background:color-mix(in srgb,currentColor 9%,transparent)}' +
+                '.duet-toggle:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}.duet-toggle:focus-visible{outline:2px solid currentColor;outline-offset:2px}.duet-toggle:disabled{opacity:.65;cursor:default}',
             ),
             h(
               'button',
               {
                 type: 'button',
                 className: 'duet-toggle',
-                'aria-label': `Duet · ${label}`,
-                'aria-pressed': on ? 'true' : 'false',
-                disabled: !current || busy || !source.writable,
-                title: `${title}\n${t('toggleHelp')}`,
-                onClick: () => load('mode', nextMode),
+                title,
+                'aria-pressed': error || setup ? undefined : on,
+                'aria-live': 'polite',
+                disabled: busy || (!error && (!current || current.draining || !source.writable)),
+                onClick: toggle,
               },
-              h(
-                'svg',
-                {
-                  viewBox: '2 2 32 32',
-                  fill: 'none',
-                  stroke: 'currentColor',
-                  strokeWidth: 2.2,
-                  strokeLinecap: 'round',
-                  'aria-hidden': true,
-                },
-                h('path', { d: 'M15 21H13a6 6 0 0 1 0-12h4a6 6 0 0 1 6 6' }),
-                h('path', { d: 'M21 15h2a6 6 0 0 1 0 12h-4a6 6 0 0 1-6-6' }),
-                h('path', { d: 'm15 21 6-6' }),
-              ),
+              'Duet · ' + label,
             ),
-            (current?.enabled || current?.draining) &&
-              h(
-                'button',
-                {
-                  type: 'button',
-                  disabled: busy || !source.writable,
-                  title: t('stop'),
-                  'aria-label': t('stop'),
-                  onClick: () => load('stop'),
-                },
-                '■',
-              ),
-            error && h('button', { type: 'button', title: t('error'), onClick: () => load() }, t('refresh')),
           )
         }
         function Diagnostics({ check }) {
@@ -578,7 +616,8 @@ window.__ModuleLoader__.load({
           useEffect(() => {
             load()
           }, [period])
-          const button = (key, click) => h('button', { type: 'button', disabled: busy, onClick: click }, t(key))
+          const button = (key, click) =>
+            h('button', { type: 'button', disabled: busy, onClick: click }, t(key))
           const tokens = (r) => (r.missing || r.tokens === null ? t('unknown') : r.tokens.toLocaleString())
           const rows = data?.totals ?? [],
             max = rows.reduce((v, r) => Math.max(v, r.tokens), 1)

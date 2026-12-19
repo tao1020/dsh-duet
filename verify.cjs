@@ -32,7 +32,9 @@ const work = {
   evidence: 'First line',
 }
 const submitted = { status: 'SUBMITTED', reason: 'Read entry', evidence: 'index.js:1 checked' }
-const complete = (structured) => ({ result: Promise.resolve({ stopReason: 'completed', output: [], structured }) })
+const complete = (structured) => ({
+  result: Promise.resolve({ stopReason: 'completed', output: [], structured }),
+})
 const text = (result) => result.content[0].text
 function unpack(result) {
   assert.equal(result.isError, false, JSON.stringify(result).slice(0, 500))
@@ -144,6 +146,12 @@ async function test() {
       })
     },
   })
+  a.model.select(operator)
+  a.status('running')
+  assert.deepEqual(a.model.current(), pilot, 'Use the selected Pilot, not the previous session model')
+  a.status('idle')
+  assert.deepEqual(a.model.current(), operator, 'Restore the prior session selection')
+  a.model.select(pilot)
   for (const event of ['app-boot/config-reload', 'settings/document-updated', null]) {
     a.status('running')
     assert.ok(a.names().includes(label))
@@ -239,7 +247,9 @@ async function test() {
   await a.stop()
   assert.equal(a.notices.length, 1)
   assert.equal(count, 1)
-  console.log('PASS schema, real registry dispatch, mandatory review, stale/foreign decisions and evidence checks')
+  console.log(
+    'PASS schema, real registry dispatch, mandatory review, stale/foreign decisions and evidence checks',
+  )
   let failures = 0
   launch = async () => {
     failures++
@@ -586,7 +596,7 @@ async function test() {
     return complete({ ...submitted, evidence: 'x'.repeat(2000) })
   }
   const short = unpack(await a.call(label, work))
-  assert.equal(short.evidence.length, 1600)
+  assert.equal(short.evidence.length, 900)
   assert.equal(short.moreEvidence, true)
   const full = await a.call('duet_evidence', { orderId: short.orderId })
   assert.equal(JSON.parse(text(full)).evidence.length, 2000)

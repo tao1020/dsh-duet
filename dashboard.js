@@ -9,14 +9,19 @@ export function dashboard(runtime, config, request) {
   }
   const operator = config.operator.get(),
     reviewer = config.reviewer?.get()
-  const routes = { operator, reviewer: reviewer?.model ? reviewer : operator }
+  const routes = { ready: runtime.ready(), operator, reviewer: reviewer?.model ? reviewer : operator }
   if (['status', 'mode', 'stop'].includes(action)) {
     if (typeof session !== 'string' || !/^[\w:.-]{1,160}$/.test(session)) throw Error('Invalid session')
     const [agent, state] = pilots.find(([a]) => a.id === session) ?? []
     if (action === 'mode' || action === 'stop') {
-      if (mode === 'on' && (!operator?.provider || !operator.model)) throw Error('Select an Operator first')
+      if (
+        action === 'mode' &&
+        (mode === 'on' || (mode === 'inherit' && config.enabled.get())) &&
+        !routes.ready
+      )
+        throw Error('models')
       if (request.previous !== ledger.mode(session)) throw Error('Stale selection')
-      ledger.set(session, action === 'stop' ? 'off' : mode)
+      ledger.set(session, action === 'stop' ? (config.enabled.get() ? 'off' : 'inherit') : mode)
       if (action === 'stop') state?.stop.abort(Error('Duet stopped by user'))
       runtime.releasePilots()
     }
@@ -27,7 +32,7 @@ export function dashboard(runtime, config, request) {
       enabled: runtime.enabled({ id: session }),
       draining: !!state?.draining && state.turn.active.size > 0,
       active: !!agent && running.has(agent),
-      pilot: agent?.model.current(),
+      pilot: agent?.model.current() ?? config.pilot?.get(),
       ...routes,
     }
   }
@@ -61,41 +66,18 @@ export function dashboard(runtime, config, request) {
   return data
 }
 
-export function register(server, runtime, config) {
-  return server.register({
-    kind: 'exact',
-    path: '/dsh-duet/api',
-    auth: 'required',
-    async handler(req, res, peer) {
-      res.setHeader('cache-control', 'no-store')
-      res.setHeader('content-type', 'application/json')
-      const origin = new URL(server.getOrigin())
-      if (
-        peer?.principal.kind !== 'owner' ||
-        !['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress) ||
-        req.headers.origin !== origin.origin ||
-        req.headers.host !== origin.host ||
-        req.method !== 'POST' ||
-        req.headers['content-type'] !== 'application/json'
-      ) {
-        res.statusCode = 403
-        res.end('{}')
-        return
-      }
-      try {
-        let size = 0
-        const parts = []
-        for await (const chunk of req) {
-          size += chunk.length
-          if (size > 4096) throw Error('Too large')
-          parts.push(chunk)
-        }
-        const input = JSON.parse(Buffer.concat(parts).toString())
-        res.end(JSON.stringify(dashboard(runtime, config, input)))
-      } catch {
-        res.statusCode = 400
-        res.end('{}')
-      }
-    },
+export function register(connection, runtime, config) {
+  return connection.rpc.handle('/dsh-duet', async (endpoint, payload, signal, peer) => {
+    const failure = (code) => ({ ok: false, error: { code, message: code, details: {} } })
+    if (peer?.principal?.kind !== 'owner' || connection.allowsRemoteAuthorities) return failure('forbidden')
+    if (endpoint !== 'api' || signal.aborted) return failure('invalid')
+    try {
+      if (Buffer.byteLength(JSON.stringify(payload)) > 4096) return failure('invalid')
+      return { ok: true, value: dashboard(runtime, config, payload) }
+    } catch (error) {
+      if (error.message === 'models') return failure('models')
+      if (error.message === 'Stale selection') return failure('stale')
+      return failure('invalid')
+    }
   })
 }

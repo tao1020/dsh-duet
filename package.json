@@ -1,10 +1,10 @@
 {
   "name": "dsh-duet",
-  "version": "0.3.0",
-  "description": "Strict Pilot: Pilot decides and reviews evidence; Operator executes scoped orders in separate DSH sessions.",
+  "version": "0.4.0",
+  "description": "Duet: pair session models for decisions and execution, with compact evidence and per-session controls.",
   "type": "module",
   "private": true,
-  "engines": { "dsh": "^0.3.0-rc.1" },
+  "engines": { "dsh": "^0.3.0-rc.4" },
   "exports": { ".": "./index.js", "./client": "./client.js", "./icon": "./icon.svg", "./locale/*.json": "./locale/*.json" },
   "files": ["index.js", "protocol.js", "client.js", "execution.js", "pilot.js", "ledger.js", "workspace.js", "scheduler.js", "dashboard.js", "cordis.patch.yml", "locale", "icon.svg", "docs"],
   "scripts": { "test": "node core.test.js && node verify.cjs" },
