@@ -53,7 +53,7 @@ export function pilotTools(runtime, parent, state, defineTool) {
   }[mode]
   const delegate = tool(
     'duet_delegate',
-    `Decide and review; answer from context directly. ${routing} Direct execution budget ${direct}, not a target. Use ${state.operator.model} for up to ${limit} independent tasks in parallel; combine related work, never pad. For coding give initial relative paths. In Full Access let Operator handle needed workspace edits, moves and authorized deletions with apply_patch; otherwise list exact files. Review changes. Pass paths, not logs. Separate worktrees for major changes. Review each result; spot-check risks and gaps, avoid duplicate reads, test integration. Report milestones only. No messaging, production or approval bypass.`,
+    `Decide and review; answer from context directly. ${routing} Direct execution budget ${direct}, not a target. Use ${state.operator.model} for up to ${limit} independent tasks in parallel; combine related work, never pad. For coding give initial files. In Full Access allow absolute paths and workdir across authorized local repositories for edits, moves and authorized deletions with apply_patch; otherwise list exact files. Review changes. Pass paths, not logs. Separate worktrees for major changes. Review each result; spot-check risks and gaps, avoid duplicate reads, test integration. Report milestones only. No messaging, production or approval bypass.`,
     orderFields,
     async (order, exec) => {
       const turn = check(exec)

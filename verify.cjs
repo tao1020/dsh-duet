@@ -394,7 +394,7 @@ async function test() {
     defineTool({
       name: 'bash',
       description: 'test',
-      parameters: { command: { type: 'string', required: true } },
+      parameters: { command: { type: 'string', required: true }, workdir: { type: 'string' } },
       host: 'independent',
       output: {
         schema: {
@@ -409,7 +409,12 @@ async function test() {
         },
         render: () => [{ type: 'text', text: 'ok' }],
       },
-      async execute({ command }) {
+      async execute({ command, workdir }) {
+        if (command === 'pwd') {
+          assert.equal(workdir, scratch)
+          const actual = require('node:child_process').execFileSync('/bin/pwd', [], { cwd: workdir, encoding: 'utf8' })
+          assert.equal(actual.trim(), scratch)
+        }
         actions.push(command)
         if (command === 'slow') return { kind: 'promoted', jobId: 'job123' }
         return { kind: 'foreground', exitCode: command === 'fail' ? 1 : 0, timedOut: command === 'timeout' }
@@ -631,7 +636,7 @@ async function test() {
   const scratch = await fs.mkdtemp(join(root, 'duet-write-'))
   const file = join(scratch, 'example.js')
   let writes = 0
-  provide('workingDirectory', { host: () => null, ensure: async () => scratch })
+  provide('workingDirectory', { host: () => null, ensure: async () => preset === 'danger-full-access' ? join(scratch, 'child') : scratch })
   const removeWrite = c.tools.register(
     defineTool({
       name: 'write',
@@ -681,7 +686,8 @@ async function test() {
     assert.match(text(await a.call(review, verdict(written, 'REWORK'))), /not accepted/)
     a.end()
     preset = 'danger-full-access'
-    const patch = '*** Begin Patch\n*** Delete File: example.js\n*** End Patch'
+    await fs.mkdir(join(scratch, 'child'))
+    const patch = '*** Begin Patch\n*** Delete File: ../example.js\n*** End Patch'
     const removePatch = c.tools.register(defineTool({
       name: 'apply_patch', description: 'Delete a fixture only', host: 'independent',
       parameters: { input: { type: 'string', required: true } },
@@ -698,6 +704,8 @@ async function test() {
         const child = agent(spec.childId, 1)
         child.status('running')
         try {
+          assert.equal((await child.call('bash', { command: 'pwd', workdir: scratch })).isError, false)
+          assert.equal(actions.at(-1), 'pwd')
           assert.equal((await child.call('write', { file_path: join(scratch, 'new.js') })).isError, false)
           assert.equal((await child.call('apply_patch', { input: patch })).isError, false)
         } finally {
@@ -708,12 +716,12 @@ async function test() {
       }
       const expanded = unpack(await a.call(label, { ...work, goal: 'replace fixture', constraints: 'scratch only',
         scope: ['initial.js'], requiredTools: ['write', 'apply_patch'] }))
-      assert.deepEqual(expanded.changed, ['new.js', 'example.js'])
+      assert.deepEqual(expanded.changed, [join(scratch, 'new.js'), file])
       assert.equal(await fs.readFile(join(scratch, 'new.js'), 'utf8'), 'verified')
       await assert.rejects(fs.stat(file), { code: 'ENOENT' })
       assert.match(text(await a.call(review, verdict(expanded))), /^ACCEPT/)
       a.end()
-      console.log('PASS Full Access absolute new file and patch deletion tracked for Pilot')
+      console.log('PASS Full Access external workdir, new file and patch deletion tracked for Pilot')
     } finally {
       preset = 'auto'
       removePatch()

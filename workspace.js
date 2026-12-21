@@ -1,7 +1,8 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { realpath, lstat } from 'node:fs/promises'
-import { join, resolve, relative, isAbsolute, sep } from 'node:path'
+import { join, resolve, relative, isAbsolute, sep, dirname, parse } from 'node:path'
+import { targetName } from './protocol.js'
 
 const run = promisify(execFile)
 async function git(cwd, args, signal) {
@@ -34,7 +35,7 @@ async function checkout(cwd, signal) {
   const common = (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], signal)).trim()
   return { root: path, common: await realpath(common) }
 }
-export async function workspace(parent, order, signal) {
+export async function workspace(parent, order, signal, external = false) {
   const wd = parent.ctx.get('workingDirectory')
   if (wd?.host(parent.session)) throw Error('Duet: remote workspaces need native execution.')
   const base = await realpath(wd ? await wd.ensure(parent, signal) : process.cwd())
@@ -54,17 +55,12 @@ export async function workspace(parent, order, signal) {
     const list = await git(base, ['worktree', 'list', '--porcelain', '-z'], signal)
     if (!list.split('\0').includes(`worktree ${cwd}`)) throw Error('Worktree is not registered.')
   }
-  const files = order.scope.filter((f) => f !== 'READ_ONLY')
+  const files = [...new Set(order.scope.filter((f) => f !== 'READ_ONLY')
+    .map((f) => targetName(cwd, f, external && !order.worktree)))]
   const keys = (order.resources ?? []).map((s) => 'resource:' + s.trim().toLowerCase())
   if (order.worktree) keys.push('tree:' + cwd)
   for (const file of files) {
     const path = resolve(cwd, file)
-    if (
-      relative(cwd, path)
-        .split(sep)
-        .some((s) => s === '..' || s.toLowerCase() === '.git')
-    )
-      throw Error('Invalid target')
     keys.push('file:' + path.normalize('NFC').toLowerCase())
   }
   return { cwd, keys, files, repo: source.common ?? source.root, git: !!source.common }
@@ -75,8 +71,8 @@ export async function workspace(parent, order, signal) {
 export async function fingerprintsOf(ws) {
   const fingerprints = new Map()
   for (const file of ws.files) {
-    let dir = ws.cwd
-    for (const part of file.split(sep)) {
+    let dir = isAbsolute(file) ? parse(file).root : ws.cwd
+    for (const part of relative(dir, resolve(ws.cwd, file)).split(sep)) {
       dir = join(dir, part)
       try {
         const stat = await lstat(dir, { bigint: true })
@@ -93,21 +89,37 @@ export async function fingerprintsOf(ws) {
   }
   return fingerprints
 }
+// Find the checkout containing the target even when its parent is not created yet.
+export async function targetRepo(path, signal) {
+  let dir = path
+  while (true) {
+    try {
+      await lstat(dir)
+      break
+    } catch (e) {
+      if (e.code !== 'ENOENT' || dirname(dir) === dir) throw e
+      dir = dirname(dir)
+    }
+  }
+  return checkout(dir, signal)
+}
+
 export async function preflight(ws, signal, approved = new Map()) {
   const fingerprints = await fingerprintsOf(ws)
-  if (ws.git && ws.files.length) {
-    const check = ws.files.filter(
-      (f) => !approved.has(f) || !fingerprints.has(f) || fingerprints.get(f) !== approved.get(f),
-    )
-    if (check.length) {
-      const changes = await git(
-        ws.cwd,
-        ['status', '--porcelain=v1', '--untracked-files=all', '--ignored', '--', ...check],
-        signal,
-      )
-      if (changes)
-        throw Error('Existing changes in scoped files. Preserve them; inspect and ask before overlapping edits.')
-    }
+  const groups = new Map()
+  for (const file of ws.files) {
+    if (fingerprints.has(file) && approved.get(file) === fingerprints.get(file)) continue
+    const path = resolve(ws.cwd, file)
+    const repo = await targetRepo(dirname(path), signal)
+    if (!repo.common) continue
+    if (!groups.has(repo.root)) groups.set(repo.root, [])
+    groups.get(repo.root).push(relative(repo.root, path))
+  }
+  for (const [root, files] of groups) {
+    const changes = await git(root,
+      ['status', '--porcelain=v1', '--untracked-files=all', '--ignored', '--', ...files], signal)
+    if (changes)
+      throw Error('Existing changes in scoped files. Preserve them; inspect and ask before overlapping edits.')
   }
   return fingerprints
 }
