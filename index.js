@@ -169,7 +169,7 @@ export function apply(ctx, config) {
       .map(model)
   }
   const ready = () => routes().length > 0
-  const enabled = (a) => ({ on: true, off: false, inherit: config.enabled.get() })[ledger.mode(a.id)]
+  const enabled = (a) => ({ on: true, balanced: true, save: true, off: false, inherit: config.enabled.get() })[ledger.mode(a.id)]
   const runtime = {
     ctx,
     ledger,
@@ -270,7 +270,7 @@ export function apply(ctx, config) {
         state.idleMs = Number.isInteger(seconds) && seconds >= 10 && seconds <= 900 ? seconds * 1000 : 300000
         const reviewer = config.reviewer?.get()
         state.reviewer = reviewer?.model ? model(reviewer) : state.operator
-        state.policy = policy(config, ctx.subagents.maxActiveSubagents)
+        state.policy = policy(config, ctx.subagents.maxActiveSubagents, ledger.mode(agent.id))
         const selected = config.pilot?.get()
         const previous = agent.model.current()
         state.paused = sameModel(previous, state.operator) || sameModel(selected, state.operator)

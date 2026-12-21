@@ -2,6 +2,7 @@ window.__ModuleLoader__.load({
   id: 'dsh-duet',
   factory(require) {
     const { createElement: h, useState, useId, useEffect, useRef, useSyncExternalStore } = require('react')
+    const normalizeStrategy = (mode) => mode === 'balanced' ? 'balanced' : 'save'
     const ns = 'dsh-duet'
     const zh = {
       active: '已启用',
@@ -12,8 +13,8 @@ window.__ModuleLoader__.load({
       retry: '重试',
       setup: '待配置',
       guide: '设置 → Duet',
-      missingState: '不可用 · 点按关闭',
-      next: '下轮开启',
+      missingState: '不可用',
+      next: '下轮生效',
       forbidden: '仅限本机所有者连接。',
       stale: '状态已变化，点击重新读取。',
       operator: '副模型 · 执行与取证',
@@ -25,7 +26,7 @@ window.__ModuleLoader__.load({
       inherit: '跟随全局',
       on: '开启',
       off: '关闭',
-      toggleHelp: '仅切换本会话。关闭会请求取消在途派单。',
+      toggleHelp: '选择本会话的档位。关闭会请求取消在途派单。',
       stop: '立即停止协作',
       draining: '退出中',
       check: '只读自检',
@@ -87,13 +88,11 @@ window.__ModuleLoader__.load({
       backupHint:
         '首选不可用、额度用尽或无响应时，按顺序切换。任务可能发送给不同服务商。执行过写入或命令后不会自动重跑。',
       balanced: '均衡',
-      saveMode: '节省（推荐）',
-      lean: '极致节省',
+      saveMode: '节省',
       parallel: '每会话并发上限',
       host: '宿主上限',
       balancedHint: '主模型可直接操作 5 次，批量工作交给副模型。',
-      saveHint: '主模型最多直接操作 2 次，优先派发编码和测试。',
-      leanHint: '执行工作交给副模型，主模型负责决策、复核和必要接管。',
+      saveHint: '执行工作交给副模型，主模型负责决策、复核和必要接管。',
       Pilot: '主模型',
       Operator: '副模型',
       Reviewer: '独立审查',
@@ -164,7 +163,7 @@ window.__ModuleLoader__.load({
       inherit: 'Global',
       on: 'On',
       off: 'Off',
-      toggleHelp: 'Toggle this session. Turning off cancels active orders.',
+      toggleHelp: 'Choose a mode for this session. Turning off cancels active orders.',
       stop: 'Stop collaboration now',
       draining: 'Draining',
       check: 'Read-only check',
@@ -227,13 +226,11 @@ window.__ModuleLoader__.load({
       backupHint:
         'Try backups in order on outages, quota exhaustion or inactivity. Tasks may go to other providers. Never replay writes or commands.',
       balanced: 'Balanced',
-      saveMode: 'Save (recommended)',
-      lean: 'Maximum savings',
+      saveMode: 'Save',
       parallel: 'Concurrent orders per session',
       host: 'Host limit',
       balancedHint: '5 direct attempts; delegate bulk work.',
-      saveHint: '2 direct attempts; delegate coding and tests early.',
-      leanHint: 'Delegate all execution except verification and explicit takeover.',
+      saveHint: 'Delegate all execution except verification and explicit takeover.',
       Pilot: 'Pilot',
       Operator: 'Operator',
       Reviewer: 'Reviewer',
@@ -337,6 +334,7 @@ window.__ModuleLoader__.load({
             idleSeconds: 300,
             ...(edit?.value ?? source.value),
           }
+          value.strategy = normalizeStrategy(value.strategy)
           const groups = catalog?.groups ?? []
           const entries = new Map()
           for (const group of groups)
@@ -472,7 +470,7 @@ window.__ModuleLoader__.load({
               roles.every((k) => value[k] === source.value[k]) &&
               value.idleSeconds === (source.value.idleSeconds ?? 300) &&
               JSON.stringify(value.backups) === JSON.stringify(source.value.backups ?? []) &&
-              value.strategy === (source.value.strategy ?? 'save') &&
+              value.strategy === normalizeStrategy(source.value.strategy) &&
               value.parallel === (source.value.parallel ?? 5)
             const seen = new Set()
             const selections = [
@@ -570,7 +568,7 @@ window.__ModuleLoader__.load({
                       value: value.strategy,
                       onChange: (e) => change({ strategy: e.target.value }),
                     },
-                    ['balanced', 'save', 'lean'].map((k) =>
+                    ['balanced', 'save'].map((k) =>
                       h('option', { key: k, value: k }, t(k === 'save' ? 'saveMode' : k)),
                     ),
                   ),
@@ -736,6 +734,191 @@ window.__ModuleLoader__.load({
           r?.model ? [r.provider, r.model, r.reasoningEffort].filter(Boolean).join(' / ') : t('unknown')
         const emptySubscribe = () => () => {},
           emptyModel = () => null
+        function Picker({ value, title, label, disabled, choose, retry }) {
+          const id = useId(),
+            trigger = useRef(null),
+            panel = useRef(null)
+          const [open, setOpen] = useState(false)
+          const keyboard = useRef(false)
+          const modes = ['balanced', 'save', 'off']
+          const name = (mode) => t(mode === 'save' ? 'saveMode' : mode)
+          const native = 'popover' in HTMLElement.prototype
+          const focusGroup = 'focusGroup' in HTMLElement.prototype
+          useEffect(() => {
+            const menu = panel.current,
+              button = trigger.current
+            if (!menu || !button) return
+            const place = () => {
+              if (CSS.supports('position-area: block-start span-inline-end')) return
+              const r = button.getBoundingClientRect()
+              menu.style.left = Math.max(4, Math.min(innerWidth - menu.offsetWidth - 4, r.left)) + 'px'
+              menu.style.top =
+                Math.max(
+                  4,
+                  r.top > menu.offsetHeight + 6
+                    ? r.top - menu.offsetHeight - 6
+                    : Math.min(r.bottom + 6, innerHeight - menu.offsetHeight - 4),
+                ) + 'px'
+            }
+            const toggle = () => {
+              const shown = menu.matches(':popover-open')
+              setOpen(shown)
+              if (!shown) return
+              place()
+              if (keyboard.current) menu.querySelector('button').focus()
+              else button.focus({ preventScroll: true })
+            }
+            const outside = (event) => {
+              if (!menu.contains(event.target) && event.target !== button) menu.hidePopover()
+            }
+            menu.addEventListener('toggle', toggle)
+            document.addEventListener('focusin', outside)
+            window.addEventListener('resize', place)
+            return () => {
+              menu.removeEventListener('toggle', toggle)
+              document.removeEventListener('focusin', outside)
+              window.removeEventListener('resize', place)
+            }
+          }, [retry])
+          useEffect(() => {
+            if (disabled) panel.current?.hidePopover()
+          }, [disabled])
+          if (!native && !retry)
+            return h(
+              'select',
+              {
+                className: 'duet-toggle',
+                'aria-label': 'Duet',
+                title,
+                value,
+                disabled,
+                onChange: (e) => choose(e.target.value),
+              },
+              modes.map((mode) => h('option', { key: mode, value: mode }, 'Duet · ' + name(mode))),
+            )
+          const close = () => {
+            panel.current?.hidePopover()
+            trigger.current?.focus()
+          }
+          function keys(e) {
+            if (e.key === 'Tab') return close()
+            if (e.key === 'Escape') {
+              e.preventDefault()
+              e.stopPropagation()
+              return close()
+            }
+            if (focusGroup || !['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+            const items = [...e.currentTarget.querySelectorAll('button')]
+            const next =
+              e.key === 'Home'
+                ? 0
+                : e.key === 'End'
+                  ? items.length - 1
+                  : (items.indexOf(e.target) + (e.key === 'ArrowUp' ? -1 : 1) + items.length) % items.length
+            e.preventDefault()
+            e.stopPropagation()
+            items[next].focus()
+          }
+          const invoke =
+            'commandForElement' in HTMLButtonElement.prototype
+              ? { commandfor: id, command: 'toggle-popover' }
+              : { popoverTarget: id }
+          return h(
+            'span',
+            { className: 'duet-switch' },
+            h(
+              'style',
+              null,
+              `
+              .duet-switch{display:inline-flex}
+              .duet-toggle{display:inline-flex;align-items:center;gap:.32rem;font:inherit;font-size:.78rem;white-space:nowrap;line-height:1.3;padding:.24rem .56rem;color:var(--dsw-alias-label-secondary);border-radius:2rem;border:1px solid var(--dsw-alias-border-l2,currentColor);background:transparent;cursor:pointer}
+              .duet-toggle[data-on=true],.duet-toggle[aria-expanded=true]{color:var(--dsw-alias-state-business-primary);border-color:currentColor;background:color-mix(in srgb,currentColor 9%,transparent)}
+              .duet-toggle:hover:not(:disabled),.duet-options button:is(:hover,:focus-visible){background:var(--dsw-alias-interactive-bg-hover)}
+              .duet-toggle:focus-visible,.duet-options button:focus-visible{outline:2px solid currentColor;outline-offset:-2px}
+              .duet-toggle:disabled{opacity:.65;cursor:default}
+              .duet-options{position:fixed;font:inherit;font-size:.85rem;min-width:8rem;padding:4px;max-height:90vh;border-radius:12px;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base,Canvas);color:var(--dsw-alias-label-primary,CanvasText);box-shadow:0 6px 22px #0002}
+              @supports (position-area:block-start span-inline-end){.duet-options{inset:auto;margin:6px 0;position-area:block-start span-inline-end;position-try-fallbacks:flip-inline,flip-block,flip-block flip-inline}}
+              @supports not (position-area:block-start span-inline-end){.duet-options{inset:auto;margin:0}}
+              .duet-options button{display:flex;align-items:center;gap:.4rem;padding:0 .7rem;min-height:34px;width:100%;background:transparent;border:0;border-radius:8px;color:inherit;font:inherit;cursor:pointer}
+              .duet-options button:before{content:'';width:1rem}
+              .duet-options button[aria-checked=true]{color:var(--dsw-alias-state-business-primary);font-weight:600}
+              .duet-options button[aria-checked=true]:before{content:'✓' / ''}
+            `,
+            ),
+            h(
+              'button',
+              {
+                ref: trigger,
+                id: id + '-button',
+                type: 'button',
+                className: 'duet-toggle',
+                title,
+                disabled,
+                'data-on': value !== 'off',
+                'aria-live': 'polite',
+                ...(retry ? {} : { ...invoke, 'aria-haspopup': 'menu', 'aria-expanded': open }),
+                onClick: (e) => {
+                  if (retry) return choose()
+                  keyboard.current = e.detail === 0
+                },
+                onKeyDown: (e) => {
+                  if (retry || e.key !== 'ArrowDown') return
+                  e.preventDefault()
+                  if (panel.current.matches(':popover-open')) panel.current.querySelector('button').focus()
+                  else e.currentTarget.click()
+                },
+              },
+              'Duet · ' + label,
+              !retry &&
+                h(
+                  'svg',
+                  { width: 10, height: 10, viewBox: '0 0 10 10', 'aria-hidden': true },
+                  h('path', {
+                    d: open ? 'M1 3 L5 7 L9 3' : 'M1 7 L5 3 L9 7',
+                    stroke: 'currentColor',
+                    strokeWidth: 1.4,
+                    fill: 'none',
+                  }),
+                ),
+            ),
+            !retry &&
+              h(
+                'div',
+                { id, ref: panel, popover: 'auto', className: 'duet-options' },
+                h(
+                  'div',
+                  {
+                    focusgroup: 'menu nomemory',
+                    role: focusGroup ? undefined : 'menu',
+                    'aria-labelledby': id + '-button',
+                    onKeyDown: keys,
+                  },
+                  h(
+                    'div',
+                    { role: 'group', 'aria-label': 'Duet' },
+                    modes.map((mode) =>
+                      h(
+                        'button',
+                        {
+                          key: mode,
+                          type: 'button',
+                          role: 'menuitemradio',
+                          'aria-checked': value === mode,
+                          tabIndex: focusGroup ? undefined : -1,
+                          onPointerMove: (e) => e.currentTarget.focus({ preventScroll: true }),
+                          onClick: () => {
+                            close()
+                            if (mode !== value && !disabled) choose(mode)
+                          },
+                        },
+                        name(mode),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+          )
+        }
         function Switch({ sessionId, useSession }) {
           const running = useSession((s) => s.running),
             child = useSession((s) => !!s.subagent)
@@ -798,28 +981,22 @@ window.__ModuleLoader__.load({
           const paused =
             on && !!primary && [key(selected ?? current?.pilot), key(current.fixed)].includes(primary)
           const setup = current && !current.ready && !current.active
-          const label =
-            error === 'missing'
-              ? t('guide')
-              : error
-                ? t('retry')
-                : !current || busy
-                  ? '…'
-                  : setup
-                    ? t(on ? 'missingState' : 'setup')
-                    : current.draining
-                      ? t('draining')
-                      : paused
-                        ? t('paused')
-                        : on && running && !current.active
-                          ? t('next')
-                          : t(on ? 'on' : 'off')
+          const value = on ? normalizeStrategy(current.strategy) : 'off'
+          const modeLabel = t(value === 'save' ? 'saveMode' : value)
+          const pending = on && running && (!current.active || current.activeStrategy !== value)
+          const label = error
+            ? t(error === 'missing' ? 'guide' : 'retry')
+            : !current || busy
+              ? '…'
+              : current.draining
+                ? t('draining')
+                : modeLabel
           const title = error
             ? t(error)
             : setup
               ? t('missing')
               : [
-                  ...(paused ? [t('same')] : []),
+                  ...(paused ? [t('same')] : pending ? [t('next')] : []),
                   t('pilot') +
                     ': ' +
                     (selected
@@ -828,39 +1005,23 @@ window.__ModuleLoader__.load({
                         ? route(current.pilot)
                         : t('session')),
                   t('operator') + ': ' + route(current?.primary ?? current?.operator),
-                  current?.mode === 'inherit' ? t('inherit') : t(on ? 'on' : 'off'),
+                  current?.mode === 'inherit' ? t('inherit') : modeLabel,
                   t('toggleHelp'),
                 ].join('\n')
-          function toggle() {
-            if (setup && !error && !on) return fail('missing')
-            if (error) return load()
-            const mode = current.global === !on ? 'inherit' : on ? 'off' : 'on'
-            return load(on ? 'stop' : 'mode', mode)
-          }
-          return h(
-            'span',
-            { className: 'duet-switch', title },
-            h(
-              'style',
-              null,
-              '.duet-switch{display:inline-flex}.duet-toggle{font:inherit;font-size:.78rem;white-space:nowrap;line-height:1.3;padding:.24rem .6rem;color:var(--dsw-alias-label-secondary);border-radius:2rem;border:1px solid var(--dsw-alias-border-l2,currentColor);background:transparent;cursor:pointer}' +
-                '.duet-toggle[aria-pressed=true]{color:var(--dsw-alias-state-business-primary);border-color:currentColor;background:color-mix(in srgb,currentColor 9%,transparent)}' +
-                '.duet-toggle:hover:not(:disabled){background:var(--dsw-alias-interactive-bg-hover)}.duet-toggle:focus-visible{outline:2px solid currentColor;outline-offset:2px}.duet-toggle:disabled{opacity:.65;cursor:default}',
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                className: 'duet-toggle',
-                title,
-                'aria-pressed': error || setup ? undefined : on,
-                'aria-live': 'polite',
-                disabled: busy || (!error && (!current || current.draining || !source.writable)),
-                onClick: toggle,
-              },
-              'Duet · ' + label,
-            ),
-          )
+          return h(Picker, {
+            key: sessionId,
+            value,
+            label,
+            title,
+            retry: !!error,
+            disabled: busy || (!error && (!current || current.draining || !source.writable)),
+            choose(mode) {
+              if (error) return load()
+              if (mode === 'off') return load('stop', 'off')
+              if (setup) return fail('missing')
+              return load('mode', mode)
+            },
+          })
         }
         function Diagnostics({ check }) {
           const flag = (v) => t(v == null ? 'unknown' : v ? 'yes' : 'no')

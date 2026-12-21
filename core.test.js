@@ -34,6 +34,9 @@ import { policy, modelFault, heartbeat } from './scheduler.js'
 test('dispatch ceiling respects host and user; invalid preferences fall back', () => {
   const config = { parallel: { get: () => 7 }, strategy: { get: () => 'lean' } }
   assert.equal(policy(config, 8).limit, 7)
+  assert.equal(policy(config, 8).direct, 0)
+  assert.equal(policy(config, 8, 'balanced').direct, 5)
+  assert.equal(policy({ strategy: { get: () => 'balanced' } }, 8, 'save').direct, 0)
   assert.equal(policy(config, 2).limit, 2)
   assert.equal(policy({}, 8).mode, 'save')
   assert.equal(policy({ parallel: { get: () => -1 } }, 8).limit, 5)
@@ -117,7 +120,7 @@ test('dashboard: local authenticated owner only, stale updates rejected, indepen
       ledger,
       running: new Map(),
       pending: new Map(),
-      enabled: (a) => ledger.mode(a.id) === 'on',
+      enabled: (a) => ['balanced', 'save', 'on'].includes(ledger.mode(a.id)),
       ready: () => true,
       releasePilots() {},
     }
@@ -150,7 +153,21 @@ test('dashboard: local authenticated owner only, stale updates rejected, indepen
   req.action = 'stop'
   config.enabled.get = () => false
   assert.equal((await send()).value.mode, 'inherit')
+  req.action = 'mode'
+  req.previous = 'inherit'
+  req.mode = 'balanced'
+  runtime.ready = () => false
+  assert.equal((await send()).error.code, 'models')
+  runtime.ready = () => true
+  assert.equal((await send()).value.strategy, 'balanced')
+  req.previous = 'balanced'
+  req.mode = 'save'
+  assert.equal((await send()).value.strategy, 'save')
+  assert.equal(ledger.mode('a'), 'save')
   assert.equal(dashboard(runtime, config, { action: 'status', session: 'b' }).enabled, false)
+  req.action = 'stop'
+  req.previous = 'save'
+  assert.equal((await send()).value.enabled, false)
   ledger.close()
 })
 

@@ -17,7 +17,7 @@ export function dashboard(runtime, config, request) {
     if (action === 'mode' || action === 'stop') {
       if (
         action === 'mode' &&
-        (mode === 'on' || (mode === 'inherit' && config.enabled.get())) &&
+        (['on', 'balanced', 'save'].includes(mode) || (mode === 'inherit' && config.enabled.get())) &&
         !routes.ready
       )
         throw Error('models')
@@ -29,6 +29,8 @@ export function dashboard(runtime, config, request) {
     return {
       session,
       mode: ledger.mode(session),
+      strategy: policy(config, ctx?.subagents?.maxActiveSubagents, ledger.mode(session)).mode,
+      activeStrategy: state?.policy?.mode,
       global: config.enabled.get(),
       enabled: runtime.enabled({ id: session }),
       draining: !!state?.draining && state.turn.active.size > 0,

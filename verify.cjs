@@ -153,7 +153,8 @@ async function test() {
   })
   for (const [mode, n] of [
     ['lean', 0],
-    ['save', 2],
+    ['save', 0],
+    ['balanced', 5],
   ]) {
     strategy = mode
     a.status('running')
