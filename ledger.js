@@ -74,7 +74,7 @@ export class Ledger {
     return this.db.prepare('SELECT mode FROM preference WHERE session=?').get(session)?.mode ?? 'inherit'
   }
   set(session, mode) {
-    if (!['inherit', 'on', 'off'].includes(mode)) throw Error('Invalid Duet mode')
+    if (!['inherit', 'on', 'off', 'balanced', 'save'].includes(mode)) throw Error('Invalid Duet mode')
     if (mode === 'inherit') this.db.prepare('DELETE FROM preference WHERE session=?').run(session)
     else this.db.prepare('INSERT OR REPLACE INTO preference VALUES(?,?)').run(session, mode)
   }

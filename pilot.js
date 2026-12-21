@@ -49,8 +49,7 @@ export function pilotTools(runtime, parent, state, defineTool) {
   const { mode, limit, direct } = state.policy
   const routing = {
     balanced: 'Handle small tasks yourself; delegate bulk work.',
-    save: 'Delegate implementation, testing and bulk reads early, before investigating them yourself.',
-    lean: 'Delegate all execution, including discovery. Retain decisions, verification and explicit takeover.',
+    save: 'Delegate all execution, including discovery. Retain decisions, verification and explicit takeover.',
   }[mode]
   const delegate = tool(
     'duet_delegate',

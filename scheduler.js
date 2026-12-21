@@ -63,9 +63,10 @@ function conflicts(a, b) {
   return false
 }
 
-export function policy(config, hostLimit) {
-  const strategy = config.strategy?.get()
-  const mode = ['balanced', 'save', 'lean'].includes(strategy) ? strategy : 'save'
+export function policy(config, hostLimit, preference) {
+  // Legacy lean and save both use the former zero-direct-operation policy.
+  const strategy = ['balanced', 'save'].includes(preference) ? preference : config.strategy?.get()
+  const mode = strategy === 'balanced' ? 'balanced' : 'save'
   const host = Number.isSafeInteger(hostLimit) && hostLimit > 0 ? hostLimit : 5
   const requested = config.parallel?.get()
   const parallel = Number.isSafeInteger(requested) && requested > 0 ? requested : 5
@@ -74,7 +75,7 @@ export function policy(config, hostLimit) {
     host,
     parallel,
     limit: Math.min(host, parallel),
-    direct: { balanced: 5, save: 2, lean: 0 }[mode],
+    direct: mode === 'balanced' ? 5 : 0,
   }
 }
 export function newTurn() {
