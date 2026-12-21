@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { join } from 'node:path'
+import { join, resolve, dirname } from 'node:path'
+import { realpath } from 'node:fs/promises'
 import { guardOperator, observe, reads, writeTargets } from './protocol.js'
 import {
   Circuit,
@@ -15,7 +16,7 @@ import {
 import { Ledger, usageOf } from './ledger.js'
 import { pilotTools, directNames, forbidden } from './pilot.js'
 import { register } from './dashboard.js'
-import { fingerprintsOf, preflight } from './workspace.js'
+import { fingerprintsOf, preflight, targetRepo } from './workspace.js'
 
 const host = createRequire(
   process.env.DSH_INSTALL_DIR
@@ -352,19 +353,32 @@ export function apply(ctx, config) {
     const { job, item } = child
     const signal = AbortSignal.any([exec.signal, item.stop.signal])
     exec.signal = signal
-    const release = await commands.acquire(item.id, ['mutation:' + item.ws.repo], signal)
+    const targets = writeTargets(job, exec)
+    const repos = new Set([item.ws.repo])
+    const checkAccess = () => {
+      if ((job.flexible || job.external) && !item.canExpand()) throw Error('Full Access revoked. Redispatch.')
+    }
+    checkAccess()
+    if (job.external) {
+      const dirs = new Set(targets.map((file) => dirname(resolve(item.ws.cwd, file))))
+      if (exec.name === 'bash' && exec.arguments.workdir)
+        dirs.add(await realpath(resolve(item.ws.cwd, exec.arguments.workdir)))
+      for (const dir of dirs) {
+        const repo = await targetRepo(dir, signal)
+        repos.add(repo.common ?? repo.root)
+      }
+    }
+    const release = await commands.acquire(item.id, [...repos].map((r) => 'mutation:' + r), signal)
     try {
       signal.throwIfAborted()
       if (job.failure) throw Error(job.failure)
-      if ([...runtime.quarantine.values()].some((q) => q.repo === item.ws.repo))
+      if ([...runtime.quarantine.values()].some((q) => q.repos.some((repo) => repos.has(repo))))
         throw Error('Unconfirmed job in this repository.')
-      const targets = writeTargets(job, exec)
       if (targets.length) {
         const ws = item.ws
-        if (job.flexible && !item.canExpand()) throw Error('Full Access revoked. Redispatch.')
         const extra = targets.filter((file) => !ws.files.includes(file))
         if (extra.length) {
-          locks.extend(item.id, extra.map((file) => 'file:' + join(ws.cwd, file).normalize('NFC').toLowerCase()))
+          locks.extend(item.id, extra.map((file) => 'file:' + resolve(ws.cwd, file).normalize('NFC').toLowerCase()))
           const baseline = await preflight({ ...ws, files: extra }, signal)
           for (const [file, stamp] of baseline) {
             item.before.set(file, stamp)
@@ -377,6 +391,7 @@ export function apply(ctx, config) {
           throw Error('Target changed during execution. Inspect first.')
       }
       signal.throwIfAborted()
+      checkAccess()
       job.longRunning = exec.name === 'bash' && /\b(build|test|check)\b/.test(exec.arguments.command)
       const result = await next()
       if (exec.name === 'bash' && result.value?.jobId) {
@@ -390,7 +405,7 @@ export function apply(ctx, config) {
           if (!['killed', 'completed', 'failed'].includes(view.status)) throw Error('Still running')
         } catch {
           item.unconfirmed = id
-          runtime.quarantine.set(item.id, { id, owner, repo: item.ws.repo })
+          runtime.quarantine.set(item.id, { id, owner, repos: [...repos] })
           job.failure = `Unconfirmed background job ${id}. Verify before retrying.`
         }
       }

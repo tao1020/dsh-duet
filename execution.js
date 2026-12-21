@@ -154,7 +154,7 @@ export async function runOrder(runtime, parent, state, item, order, job, signal)
   ledger.begin(item.id, parent.id, 'Operator', state.operator, order.goal)
   let release
   try {
-    item.ws = await workspace(parent, order, signal)
+    item.ws = await workspace(parent, order, signal, job.external)
     job.cwd = item.ws.cwd
     job.worktree = !!order.worktree
     release = await locks.acquire(item.id, item.ws.keys, signal)

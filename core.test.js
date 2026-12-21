@@ -294,7 +294,17 @@ test('temporary real Git checkout: sibling worktree, target collisions and symli
   const parent = { ctx: { get: () => ({ host: () => undefined, ensure: () => root }) } }
   const ws = await workspace(parent, { scope: ['a'] }, signal)
   await preflight(ws, signal)
+  const other = { ctx: { get: () => ({ host: () => undefined, ensure: () => dirname(root) }) } }
+  const sub = await mkdtemp(join(root, 'child-'))
+  const nested = { ctx: { get: () => ({ host: () => undefined, ensure: () => sub }) } }
+  const external = await workspace(nested, { scope: ['../a', join(root, 'a')] }, signal, true)
+  assert.deepEqual(external.files, [join(root, 'a')])
+  assert.deepEqual(external.keys, ws.keys)
+  assert.ok((await preflight(external, signal)).has(join(root, 'a')))
   await writeFile(join(root, 'a'), 'user edit')
+  await assert.rejects(preflight(external, signal), /Existing changes/)
+  const fromOutside = await workspace(other, { scope: [join(root, 'a')] }, signal, true)
+  await assert.rejects(preflight(fromOutside, signal), /Existing changes/)
   await assert.rejects(preflight(ws, signal), /Existing changes/)
   await symlink('a', join(root, 'alias'))
   await assert.rejects(preflight({ ...ws, files: ['alias'] }, signal), /Symlink/)
@@ -350,8 +360,21 @@ test('Full Access coding tracks extra files and both move targets; reads stay re
   const change = patch('*** Update File: a\n*** Move to: b\n@@\n-x\n+y\n*** Delete File: old\n*** Add File: new\n+x')
   assert.equal(guardOperator(job, change), undefined)
   assert.deepEqual(writeTargets(job, change), ['a', 'b', 'old', 'new'])
-  for (const bad of [edit('/project2/a'), edit('../x'), edit('.Git/config'), patch('*** Delete File: /tmp/x'),
-    patch('*** Update File: a\n*** Move to: ../out'), patch('*** Add File: a\n+x\n*** Delete File: .git/config')])
+  const cmd = (workdir) => ({ name: 'bash', arguments: { command: 'pwd', workdir } })
+  for (const dir of ['.', '/project', '../sibling', '/another/component'])
+    assert.equal(guardOperator(job, cmd(dir)), undefined)
+  const limited = { ...prepare(order), cwd: job.cwd }
+  assert.equal(guardOperator(limited, cmd('.')), undefined)
+  assert.ok(guardOperator(limited, cmd('/another')))
+  assert.ok(guardOperator(job, { name: 'bash', arguments: { command: 'pwd', run_in_background: true } }))
+  assert.deepEqual(writeTargets(job, edit('/project2/a')), ['/project2/a'])
+  assert.deepEqual(writeTargets(job, edit('../x')), ['/x'])
+  assert.deepEqual(writeTargets(job, patch('*** Update File: a\n*** Move to: ../out')), ['a', '/out'])
+  const tree = { ...prepare({ ...order, worktree: '/project' }, false, true), cwd: job.cwd }
+  assert.ok(guardOperator(tree, edit('../out')))
+  assert.ok(guardOperator(tree, cmd('/other')))
+  for (const bad of [edit('symlink/../x'), edit('.Git/config'), patch('*** Delete File: /tmp/x'),
+    patch('*** Update File: a\n*** Move to: ../.git/out'), patch('*** Add File: a\n+x\n*** Delete File: .git/config')])
     assert.ok(guardOperator(job, bad))
   for (const restricted of [prepare(order), prepare(order, true, true), prepare({ ...order, scope: ['READ_ONLY'] }, false, true)]) {
     assert.ok(guardOperator(restricted, change))
