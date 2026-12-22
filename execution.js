@@ -57,7 +57,7 @@ async function activate(runtime, parent, item, route, job, outer, role, record) 
           delivery: 'caller',
           provider: 'spawn',
           label: `Duet · ${role} · ${item.key.slice(0, 32)}`,
-          maxDepth: Math.min(1, ctx.subagents.resolveMaxDepth() ?? 1),
+          maxDepth: ctx.subagents.resolveMaxDepth(),
           agentOptions: { ...route },
           outputSchema: job.reviewer ? reviewerSchema : reportSchema,
           prompt: [{ type: 'text', text: job.prompt }],
@@ -131,7 +131,7 @@ async function executeOperator(runtime, parent, state, item, order, job, signal)
     signal.throwIfAborted()
     const fault = result.stopReason === 'error' && (job.fault || modelFault(result.diagnostic))
     const next = sameModel(state.operator, parent.model.current()) ? undefined : backup()
-    if (!fault || !next || job.effects || job.failure || state.draining || item.unconfirmed) {
+    if (!fault || !next || job.effects || job.failure || state.draining) {
       if (fault && !next && !job.failure && !job.effects)
         state.turn.fallback = 'Operator execution failed: ' + fault
       return {
@@ -191,8 +191,7 @@ export async function runOrder(runtime, parent, state, item, order, job, signal)
     item.review = { orderId: item.id, status: 'BLOCKED', reason, evidence: reason }
     ledger.report(item.id, 'BLOCKED', reason)
   } finally {
-    if (item.unconfirmed) runtime.quarantine.get(item.id).release = release
-    else release?.()
+    release?.()
   }
   return item.review
 }

@@ -55,7 +55,7 @@ export async function workspace(parent, order, signal, external = false) {
     const list = await git(base, ['worktree', 'list', '--porcelain', '-z'], signal)
     if (!list.split('\0').includes(`worktree ${cwd}`)) throw Error('Worktree is not registered.')
   }
-  const files = [...new Set(order.scope.filter((f) => f !== 'READ_ONLY')
+  const files = [...new Set(order.scope.filter((f) => f !== 'READ_ONLY' && f !== 'PLUGINS')
     .map((f) => targetName(cwd, f, external && !order.worktree)))]
   const keys = (order.resources ?? []).map((s) => 'resource:' + s.trim().toLowerCase())
   if (order.worktree) keys.push('tree:' + cwd)

@@ -1,34 +1,9 @@
 import { randomUUID } from 'node:crypto'
-import { assess, briefReport, orderFields, prepare, reviewFields, reads } from './protocol.js'
+import { assess, briefReport, orderFields, prepare, reviewFields } from './protocol.js'
 import { reserve, invalidate, sameModel } from './scheduler.js'
 import { runOrder } from './execution.js'
 import { fingerprintsOf } from './workspace.js'
 
-export const forbidden = new Set([
-  'subagent',
-  'subagent_fork',
-  'workflow',
-  'send_message',
-  'list_agents',
-  'wait_agent',
-  'create_goal',
-  'update_goal',
-  'schedule_create',
-  'schedule_edit',
-  'enter_worktree',
-  'exit_worktree',
-  'plugin_manager',
-  'ask_user_question',
-  'chrome_send_message',
-  'chrome_messages',
-  'chrome_handoff',
-  'chrome_pair',
-  'chrome_protect',
-  'chrome_setup',
-  'chrome_report',
-  'computer_use_activate',
-])
-export const directNames = new Set([...reads, 'edit', 'write', 'apply_patch', 'bash', 'ask_user_question'])
 const string = (description) => ({ type: 'string', required: true, description })
 const fullAccess = (a) => a.ctx.get('permissionPresets')?.current(a.session) === 'danger-full-access'
 const output = { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] }
@@ -46,14 +21,14 @@ export function pilotTools(runtime, parent, state, defineTool) {
   function tool(name, description, parameters, execute, extra = {}) {
     return defineTool({ name, description, host: 'independent', parameters, output, execute, ...extra })
   }
-  const { mode, limit, direct } = state.policy
+  const { mode, limit } = state.policy
   const routing = {
     balanced: 'Handle small tasks yourself; delegate bulk work.',
-    save: 'Delegate all execution, including discovery. Retain decisions, verification and explicit takeover.',
+    save: 'Prefer delegating bulk execution to save tokens. You may use host tools directly.',
   }[mode]
   const delegate = tool(
     'duet_delegate',
-    `Decide and review; answer from context directly. ${routing} Direct execution budget ${direct}, not a target. Use ${state.operator.model} for up to ${limit} independent tasks in parallel; combine related work, never pad. For coding give initial files. In Full Access allow absolute paths and workdir across authorized local repositories for edits, moves and authorized deletions with apply_patch; otherwise list exact files. Review changes. Pass paths, not logs. Separate worktrees for major changes. Review each result; spot-check risks and gaps, avoid duplicate reads, test integration. Report milestones only. No messaging, production or approval bypass.`,
+    `Decide and review; answer from context directly. ${routing} Use ${state.operator.model} for up to ${limit} independent tasks in parallel; combine related work, never pad. For coding give initial files. In Full Access allow absolute paths and workdir across authorized local repositories for edits, moves and authorized deletions with apply_patch; otherwise list exact files. Review changes. Pass paths, not logs. Separate worktrees for major changes. Review each result; spot-check risks and gaps, avoid duplicate reads, test integration. Report milestones only. No messaging, production or approval bypass.`,
     orderFields,
     async (order, exec) => {
       const turn = check(exec)
@@ -80,11 +55,10 @@ export function pilotTools(runtime, parent, state, defineTool) {
         Math.min(limit, runtime.ctx.subagents.maxActiveSubagents ?? limit),
       )
       item.fullAccess = inherited
-      item.canExpand = () => inherited && fullAccess(parent)
       item.high = order.risk === 'high' || !!order.worktree
       item.job = job
       item.integration = !!order.integration
-      item.writes = order.scope[0] !== 'READ_ONLY'
+      item.writes = !['READ_ONLY', 'PLUGINS'].includes(order.scope[0])
       const prior = [...turn.history.values()]
         .reverse()
         .find((r) => r.key === item.key && r.version === item.version)
@@ -136,7 +110,7 @@ export function pilotTools(runtime, parent, state, defineTool) {
   )
   const verify = tool(
     'duet_verify',
-    'Select a pending order for independent read-only Pilot checks. Normal: 3 attempts. High risk: 10; check disputed findings independently.',
+    'Select a pending order for independent Pilot checks.',
     {
       orderId: string('Pending order ID'),
       dispute: { type: 'string', description: 'Specific disagreement requiring additional verification.' },
@@ -145,16 +119,15 @@ export function pilotTools(runtime, parent, state, defineTool) {
       const turn = check(exec),
         item = turn.reviews.get(args.orderId)
       if (!item) throw Error('No such pending order.')
-      const extra = args.dispute?.trim() && item.high && item.review.independent && !item.extra ? 3 : 0
+      const dispute = args.dispute?.trim() && item.high && item.review.independent
       turn.commit = {
         token: exec.token,
         apply() {
-          if (extra) item.disputeAt = item.checked ?? 0
-          item.extra ||= extra
+          if (dispute) item.disputeAt ??= item.checked ?? 0
           turn.focus = item.id
         },
       }
-      return `Inspect ${item.ws?.cwd ?? 'workspace'} using read/grep/glob only. ${item.high ? 10 : 3} attempts plus ${item.extra || extra}; ${item.checked ?? 0} successful checks.`
+      return `Inspect ${item.ws?.cwd ?? 'workspace'}. ${item.checked ?? 0} successful checks.`
     },
   )
   const verdict = tool(

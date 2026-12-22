@@ -4,7 +4,7 @@ import { mkdtemp, realpath, symlink, writeFile, rm } from 'node:fs/promises'
 import { join, dirname, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { Circuit, ResourceQueue, invalidate, newTurn, reserve, trackCall, watch } from './scheduler.js'
+import { Circuit, ResourceQueue, invalidate, newTurn, reserve, watch } from './scheduler.js'
 import { Ledger, excerpt, usageOf, timeline } from './ledger.js'
 test('calendar series includes empty intervals, partial usage and ISO cross-year weeks', () => {
   const now = new Date(2021, 0, 1)
@@ -28,15 +28,13 @@ test('calendar series includes empty intervals, partial usage and ISO cross-year
 })
 import { workspace, preflight } from './workspace.js'
 import { dashboard, register } from './dashboard.js'
-import { prepare, guardOperator, observe, writeTargets } from './protocol.js'
+import { prepare, observe, writeTargets } from './protocol.js'
 import { policy, modelFault, heartbeat } from './scheduler.js'
 
 test('dispatch ceiling respects host and user; invalid preferences fall back', () => {
   const config = { parallel: { get: () => 7 }, strategy: { get: () => 'lean' } }
   assert.equal(policy(config, 8).limit, 7)
-  assert.equal(policy(config, 8).direct, 0)
-  assert.equal(policy(config, 8, 'balanced').direct, 5)
-  assert.equal(policy({ strategy: { get: () => 'balanced' } }, 8, 'save').direct, 0)
+  assert.equal(policy(config, 8, 'balanced').mode, 'balanced')
   assert.equal(policy(config, 2).limit, 2)
   assert.equal(policy({}, 8).mode, 'save')
   assert.equal(policy({ parallel: { get: () => -1 } }, 8).limit, 5)
@@ -44,21 +42,13 @@ test('dispatch ceiling respects host and user; invalid preferences fall back', (
   reserve(turn, {}, 'one', 1)
   assert.throws(() => reserve(turn, {}, 'two', 1), /limit 1/)
 })
-test('coding receives scoped writes, contradictory read-only dispatch fails before activation', () => {
-  const o = {
-    goal: 'edit',
-    plan: 'update',
-    constraints: 'local',
-    scope: ['READ_ONLY'],
-    acceptance: 'test',
-    evidence: 'line',
+test('tool declarations are hints for every role, not permission rules', () => {
+  for (const reviewer of [false, true]) {
+    const job = prepare({ goal: 'inspect', plan: 'check', constraints: 'no changes', scope: ['READ_ONLY'],
+      acceptance: 'ok', evidence: 'list', requiredTools: ['bash', 'custom_plugin'], browser: ['chrome_claim'] }, reviewer)
+    assert.ok(job.prompt.includes('chrome_claim'))
+    assert.ok(!('allowed' in job))
   }
-  for (const name of ['edit', 'write', 'bash'])
-    assert.throws(() => prepare({ ...o, requiredTools: [name] }), /READ_ONLY/)
-  const j = prepare({ ...o, scope: ['a.js'] })
-  assert.ok(j.allowed.has('write') && j.allowed.has('edit'))
-  assert.equal(guardOperator(j, { name: 'write', arguments: { file_path: 'a.js' } }), undefined)
-  assert.match(guardOperator(j, { name: 'write', arguments: { file_path: 'b.js' } }), /outside scope/)
 })
 
 test('nested review summaries preserve findings without forwarding full logs', async () => {
@@ -83,7 +73,7 @@ async function temporary(t, prefix) {
   return root
 }
 
-test('required skills block execution until actually loaded; no general command list', () => {
+test('required skills are tracked for reporting', () => {
   const job = prepare({
     goal: 'read',
     plan: 'inspect',
@@ -93,12 +83,9 @@ test('required skills block execution until actually loaded; no general command 
     evidence: 'line',
     skills: ['example'],
   })
-  const cmd = { name: 'bash', arguments: { command: 'npm test' } }
-  assert.match(guardOperator(job, cmd), /skills/)
+  assert.ok(job.missing.has('example'))
   observe(job, { name: 'skill', arguments: { name: 'example' } }, { isError: false })
-  assert.equal(guardOperator(job, cmd), undefined)
-  assert.match(guardOperator(job, { name: 'bash', arguments: { command: 'git commit' } }), /Pilot/)
-  assert.match(guardOperator(job, { name: 'bash', arguments: { command: 'git push' } }), /Pilot/)
+  assert.equal(job.missing.size, 0)
 })
 
 test('restart preserves unresolved evidence and preferences without replay', async (t) => {
@@ -226,7 +213,7 @@ test('transient retry budget, no replay after effects, quota not retried', async
   })
   assert.equal(tries, 5)
 })
-test('watchdog and identical-call breaker', () => {
+test('watchdog tracks inactivity and deadline', () => {
   const job = { started: 0, progress: 0 }
   watch(job, 180000)
   assert.ok(job.checking)
@@ -234,8 +221,6 @@ test('watchdog and identical-call breaker', () => {
   job.longRunning = true
   assert.equal(watch(job, 300000), undefined)
   assert.match(watch(job, 1800000), /deadline/)
-  for (let i = 0; i < 4; i++) trackCall(job, { name: 'read', arguments: { file_path: 'a' } })
-  assert.match(job.failure, /Repeated/)
 })
 test('unknown usage is not zero, retention preserves totals and unfinished work', () => {
   const l = new Ledger(),
@@ -355,31 +340,13 @@ test('Full Access coding tracks extra files and both move targets; reads stay re
   job.cwd = '/project'
   const edit = (file_path) => ({ name: 'edit', arguments: { file_path } })
   const patch = (header) => ({ name: 'apply_patch', arguments: { input: `*** Begin Patch\n${header}\n*** End Patch` } })
-  assert.equal(guardOperator(job, edit('/project/a')), undefined)
   assert.deepEqual(writeTargets(job, edit('./src/new')), ['src/new'])
   const change = patch('*** Update File: a\n*** Move to: b\n@@\n-x\n+y\n*** Delete File: old\n*** Add File: new\n+x')
-  assert.equal(guardOperator(job, change), undefined)
   assert.deepEqual(writeTargets(job, change), ['a', 'b', 'old', 'new'])
-  const cmd = (workdir) => ({ name: 'bash', arguments: { command: 'pwd', workdir } })
-  for (const dir of ['.', '/project', '../sibling', '/another/component'])
-    assert.equal(guardOperator(job, cmd(dir)), undefined)
-  const limited = { ...prepare(order), cwd: job.cwd }
-  assert.equal(guardOperator(limited, cmd('.')), undefined)
-  assert.ok(guardOperator(limited, cmd('/another')))
-  assert.ok(guardOperator(job, { name: 'bash', arguments: { command: 'pwd', run_in_background: true } }))
   assert.deepEqual(writeTargets(job, edit('/project2/a')), ['/project2/a'])
   assert.deepEqual(writeTargets(job, edit('../x')), ['/x'])
   assert.deepEqual(writeTargets(job, patch('*** Update File: a\n*** Move to: ../out')), ['a', '/out'])
-  const tree = { ...prepare({ ...order, worktree: '/project' }, false, true), cwd: job.cwd }
-  assert.ok(guardOperator(tree, edit('../out')))
-  assert.ok(guardOperator(tree, cmd('/other')))
-  for (const bad of [edit('symlink/../x'), edit('.Git/config'), patch('*** Delete File: /tmp/x'),
-    patch('*** Update File: a\n*** Move to: ../.git/out'), patch('*** Add File: a\n+x\n*** Delete File: .git/config')])
-    assert.ok(guardOperator(job, bad))
-  for (const restricted of [prepare(order), prepare(order, true, true), prepare({ ...order, scope: ['READ_ONLY'] }, false, true)]) {
-    assert.ok(guardOperator(restricted, change))
-    assert.ok(guardOperator(restricted, edit('/project/b')))
-  }
+  assert.throws(() => writeTargets(job, edit('.Git/config')), /protected/)
 })
 
 test('extra file reservation refuses active conflict and releases with its owner', async () => {

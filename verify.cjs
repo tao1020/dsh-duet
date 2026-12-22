@@ -159,7 +159,7 @@ async function test() {
     strategy = mode
     a.status('running')
     for (let i = 0; i < n; i++) assert.equal((await a.call('read')).isError, false)
-    assert.ok((await a.call('read')).isError)
+    for (let i = 0; i < 12; i++) assert.equal((await a.call('read')).isError, false)
     a.status('idle')
   }
   strategy = 'balanced'
@@ -208,19 +208,19 @@ async function test() {
   other.status('running')
   assert.deepEqual(a.model.current(), pilot)
   assert.equal(await a.step(), true)
-  const strict = ['read', label, review, takeover, 'duet_verify', 'duet_revise', 'duet_evidence']
-  assert.deepEqual(a.names(), strict)
+  const strict = ['read', 'subagent', label, review, takeover, 'duet_verify', 'duet_revise', 'duet_evidence']
+  assert.deepEqual(new Set(a.names()), new Set(strict))
   assert.deepEqual(other.names(), ['read', 'subagent'])
   c.tools.register(read('future'))
   const removeLocal = a.ctx.get('tools').register(read('local'))
-  for (const key of ['local', 'future', 'subagent']) assert.ok((await a.call(key)).isError)
-  for (let i = 0; i < 5; i++) assert.equal((await a.call('read')).isError, false)
-  assert.ok((await a.call('read')).isError)
-  assert.equal(runs, 5)
+  strict.push('future')
+  for (const key of ['local', 'future', 'subagent']) assert.equal((await a.call(key)).isError, false)
+  for (let i = 0; i < 7; i++) assert.equal((await a.call('read')).isError, false)
+  assert.equal(runs, 10)
   runs = 0
   a.end()
   assert.equal(runs, 0)
-  console.log('PASS real DSH scope, model selection, registry, inherited and local execution guards')
+  console.log('PASS Pilot retains host tools and late registrations without quotas')
   let count = 0
   for (const key of Object.keys(work)) {
     const incomplete = { ...work }
@@ -230,7 +230,7 @@ async function test() {
   }
   for (const scope of [['../secret'], ['/tmp/file'], ['READ_ONLY', 'a'], ['*']])
     assert.ok((await a.call(label, { ...work, scope })).isError)
-  assert.ok((await a.call(label, { ...work, browser: ['chrome_send_message'] })).isError)
+  assert.ok((await a.call(label, { ...work, browser: [''] })).isError)
   assert.ok((await a.call(label, { ...work, goal: 'a'.repeat(12000) })).isError)
   assert.equal(a.notices.length, 0)
   await a.stop()
@@ -250,7 +250,7 @@ async function test() {
     const child = agent(spec.childId, 1)
     child.status('running')
     assert.equal(await child.step(), true)
-    assert.deepEqual(child.names(), ['read'])
+    assert.deepEqual(child.names(), ['read', 'subagent', 'future'])
     const response = await child.call('read')
     assert.equal(runs, 1)
     child.status('idle')
@@ -312,19 +312,19 @@ async function test() {
   })
   assert.ok((await a.call(takeover, why)).isError)
   veto()
-  assert.ok((await a.call('local')).isError)
+  assert.equal((await a.call('local')).isError, false)
   removeLocal()
-  assert.deepEqual(a.names(), strict)
+  assert.deepEqual(new Set(a.names()), new Set(strict))
   assert.match(text(await a.call(takeover, why)), /Pilot takeover/)
   assert.equal(await a.step(), true)
   assert.ok(a.names().includes('read'))
-  assert.ok(!a.names().includes('subagent'))
+  assert.ok(a.names().includes('subagent'))
   assert.equal(text(await a.call('read')), 'checked')
   assert.equal(a.model.current().model, pilot.model)
   other.end()
   assert.ok(a.names().includes('read'))
   a.end()
-  assert.deepEqual(a.names(), strict)
+  assert.deepEqual(new Set(a.names()), new Set(strict))
   console.log('PASS takeover after failure, review gate, host veto and queued turn reset')
   for (const [start, end] of [
     ['danger-full-access', 'danger-full-access'],
@@ -352,7 +352,7 @@ async function test() {
   assert.match(text(await a.call(takeover, why)), /Pilot takeover/)
   a.status('idle')
   a.status('running')
-  assert.deepEqual(a.names(), strict)
+  assert.deepEqual(new Set(a.names()), new Set(strict))
   console.log('PASS inherited Full Access guidance, downgrade and repeated rework')
   for (const data of [
     undefined,
@@ -374,7 +374,7 @@ async function test() {
     a.end()
   }
   console.log('PASS BLOCKED, unsupported claims, partial reports and no automatic retries')
-  for (const name of ['workflow', 'send_message', 'ask_user_question', 'plugin_manager', 'subagent_fork'])
+  for (const name of ['chrome_claim', 'workflow', 'send_message', 'ask_user_question', 'plugin_manager', 'subagent_fork'])
     c.tools.register(read(name))
   const actions = []
   c.tools.register(
@@ -437,18 +437,19 @@ async function test() {
       const child = agent(spec.childId, 1)
       child.status('running')
       child.ctx.get('tools').register(read('late'))
-      assert.ok((await child.call(name, args)).isError)
-      assert.ok((await child.call('read')).isError)
+      assert.equal((await child.call('chrome_claim')).isError, false)
+      assert.equal((await child.call(name, args)).isError, false)
+      assert.equal((await child.call('read')).isError, false)
       child.status('idle')
       await child.dispose()
       return complete(submitted)
     }
     const r = unpack(await a.call(label, order))
-    assert.match(r.reason, new RegExp(name))
-    await reject(r)
+    assert.equal(r.status, 'SUBMITTED', JSON.stringify(r))
+    await a.call(review, verdict(r))
   }
-  assert.deepEqual(actions, [])
-  assert.equal(runs, 2)
+  assert.deepEqual(actions, ['other.js', 'git push'])
+  actions.length = 0
   launch = async (spec) => {
     const child = agent(spec.childId, 1)
     child.status('running')
@@ -474,7 +475,7 @@ async function test() {
   const exit = unpack(await a.call(label, order))
   assert.match(exit.reason, /exit code: 1/)
   await reject(exit)
-  assert.deepEqual(actions, ['target.js', 'check', 'fail'])
+  assert.deepEqual(actions, ['target.js', 'check', 'fail', 'check'])
   for (const command of ['slow', 'timeout']) {
     launch = async (spec) => {
       const child = agent(spec.childId, 1)
@@ -489,7 +490,7 @@ async function test() {
     await reject(stalled)
   }
   console.log(
-    'PASS allowed paths and commands, denied delegation, user contact, unexpected tools and post-failure execution',
+    'PASS native and late tools remain usable after failures; reports retain errors',
   )
   c.tools.register(
     defineTool({
@@ -520,13 +521,14 @@ async function test() {
   launch = async (spec) => {
     const child = agent(spec.childId, 1)
     child.status('running')
+    assert.equal((await child.call('chrome_claim')).isError, false)
     await child.call('chrome_screenshot')
     child.status('idle')
     await child.dispose()
     return complete(submitted)
   }
   for (const images of [false, true]) {
-    const shot = await a.call(label, { ...work, images, browser: ['chrome_screenshot'] })
+    const shot = await a.call(label, { ...work, images })
     const r = unpack(shot)
     assert.equal(r.status, 'SUBMITTED', JSON.stringify(r))
     assert.equal(shot.content.length, images ? 2 : 1)
@@ -575,7 +577,9 @@ async function test() {
     prompts.push(spec.prompt[0].text)
     const child = agent(spec.childId, 1)
     child.status('running')
-    if (prompts.length > 1) assert.ok(!child.names().includes('bash'))
+    assert.ok(child.names().includes('bash'))
+    assert.equal((await a.call('future')).isError, false)
+    for (let i = 0; i < 6; i++) assert.equal((await child.call('chrome_claim')).isError, false)
     await child.call('read')
     child.status('idle')
     await child.dispose()
@@ -592,7 +596,7 @@ async function test() {
   assert.equal(high.degraded, false)
   assert.ok((await a.call(review, verdict(high))).isError)
   assert.equal((await a.call('duet_verify', { orderId: high.orderId })).isError, false)
-  assert.ok((await a.call('edit', { file_path: 'target.js' })).isError)
+  assert.equal((await a.call('edit', { file_path: 'target.js' })).isError, false)
   assert.equal((await a.call('read')).isError, false)
   assert.match(text(await a.call(review, verdict(high))), /^ACCEPT/)
   console.log('PASS blind Reviewer, compare, read-only verification and mandatory Pilot check')
