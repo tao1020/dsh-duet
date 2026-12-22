@@ -1,5 +1,4 @@
 import { setTimeout as sleep } from 'node:timers/promises'
-import { createHash } from 'node:crypto'
 
 // Acquire a complete set atomically. A waiter never owns a partial set and
 // unrelated work may pass it. Expiration never evicts a live owner.
@@ -64,7 +63,6 @@ function conflicts(a, b) {
 }
 
 export function policy(config, hostLimit, preference) {
-  // Legacy lean and save both use the former zero-direct-operation policy.
   const strategy = ['balanced', 'save'].includes(preference) ? preference : config.strategy?.get()
   const mode = strategy === 'balanced' ? 'balanced' : 'save'
   const host = Number.isSafeInteger(hostLimit) && hostLimit > 0 ? hostLimit : 5
@@ -75,7 +73,6 @@ export function policy(config, hostLimit, preference) {
     host,
     parallel,
     limit: Math.min(host, parallel),
-    direct: mode === 'balanced' ? 5 : 0,
   }
 }
 export function newTurn() {
@@ -84,9 +81,7 @@ export function newTurn() {
     reviews: new Map(),
     history: new Map(),
     versions: new Map(),
-    attempts: 0,
     integrated: new Set(),
-    counted: new Set(),
     reminders: 0,
     reworks: new Map(),
     verification: new Map(),
@@ -213,13 +208,4 @@ export function watch(job, now = Date.now()) {
   if (age >= 1_800_000) return 'Task deadline reached.'
   if (idle >= 180_000) job.checking = true
   if (idle >= (job.idleMs ?? 300_000) && !job.longRunning) return 'No progress before idle timeout.'
-}
-export function trackCall(job, exec) {
-  const signature = createHash('sha256')
-    .update(exec.name + JSON.stringify(exec.arguments ?? {}))
-    .digest('hex')
-  job.repeats = signature === job.last ? job.repeats + 1 : 1
-  job.last = signature
-  if (exec.name !== 'structured_output' && job.repeats >= 4)
-    job.failure ??= 'Repeated identical tool calls. Return BLOCKED.'
 }

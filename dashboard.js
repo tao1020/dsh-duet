@@ -1,6 +1,6 @@
 import { policy } from './scheduler.js'
 export function dashboard(runtime, config, request) {
-  const { ledger, running, locks, commands, ctx } = runtime
+  const { ledger, running, locks, ctx } = runtime
   const { action, session, mode, period, id } = request
   const pilots = [...running].filter(([, s]) => !s.child)
   const active = new Set([...runtime.pending.values()].map((c) => c.record))
@@ -46,20 +46,18 @@ export function dashboard(runtime, config, request) {
     return {
       ...routes,
       enabled: config.enabled.get(),
-      locks: [...locks.snapshot(), ...commands.snapshot()],
+      locks: locks.snapshot(),
       sessions: pilots.map(([a, s]) => ({
         session: a.id,
         pilot: a.model.current(),
         permission: a.ctx.get('permissionPresets')?.current(a.session),
         tools: ctx.tools.getAll(a).map((t) => t.name),
         direct: s.direct ?? false,
-        attempts: s.turn.attempts,
         policy: s.policy,
         active: s.turn.active.size,
         review: s.turn.reviews.size,
       })),
       jobs: !!ctx.get('jobs'),
-      unconfirmed: [...runtime.quarantine.values()].map((q) => q.id),
       restored: runtime.restored ?? null,
     }
   if (action === 'close') {
