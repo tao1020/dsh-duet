@@ -220,9 +220,11 @@ export function apply(ctx, config) {
     const child = running.get(agent)?.child
     if (child && frame.type === 'chunk') heartbeat(child.job)
   })
-  ctx.on('agent/request-error', async ({ agent, failure, signal }, next) => {
+  ctx.on('agent/request-finish', async ({ agent, reason, signal }, next) => {
+    if (reason.kind !== 'error' && reason.kind !== 'aborted') return next()
     const job = running.get(agent)?.child?.job
     if (job?.hasBackup && !job.effects && !job.failure && !signal.aborted) {
+      const failure = reason.failure
       job.fault = modelFault(`${failure.code} ${failure.status ?? ''} ${failure.message}`)
       if (job.fault) return
     }
@@ -261,7 +263,7 @@ export function apply(ctx, config) {
       return next()
     }
     const { job, item } = state.child
-    if (reads.has(exec.name) || exec.name === 'structured_output') return next()
+    if (reads.has(exec.name)) return next()
     job.effects = true
     const ws = item.ws
     let targets = []

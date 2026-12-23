@@ -15,7 +15,7 @@ const host = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'))
 delete process.env.DSH_PROFILE_DIR
 const { Context } = host('@deepseek-ai/cordis')
 const { createScope, scopeTarget } = host('@deepseek-ai/dsh-scope')
-const { defineTool, assertObjectJsonSchema, validateJsonSchemaValue } = host('@deepseek-ai/dsh-tools')
+const { defineTool } = host('@deepseek-ai/dsh-tools')
 const duet = host(join(__dirname, 'index.js'))
 const pilot = { provider: 'first', model: 'planner', reasoningEffort: 'high' }
 const operator = { provider: 'second', model: 'flash' }
@@ -32,8 +32,12 @@ const work = {
   evidence: 'First line',
 }
 const submitted = { status: 'SUBMITTED', reason: 'Read entry', evidence: 'index.js:1 checked' }
-const complete = (structured) => ({
-  result: Promise.resolve({ stopReason: 'completed', output: [], structured }),
+const resultOutput = (data) => ({
+  stopReason: 'completed',
+  output: data === undefined ? [] : [{ type: 'text', text: typeof data === 'string' ? data : JSON.stringify(data) }],
+})
+const complete = (data) => ({
+  result: Promise.resolve(resultOutput(data)),
 })
 const text = (result) => result.content[0].text
 function unpack(result) {
@@ -254,7 +258,9 @@ async function test() {
   const promptsQA = []
   launch = async spec => {
     promptsQA.push(spec.prompt[0].text)
-    assert.deepEqual(validateJsonSchemaValue(spec.outputSchema, ask), [])
+    assert.equal(spec.outputSchema, undefined)
+    assert.match(spec.prompt[0].text, /ONLY one JSON object/)
+    assert.ok(spec.prompt[0].text.includes('"CLARIFY"'))
     return complete(promptsQA.length === 1 ? ask : submitted)
   }
   const question = unpack(await a.call(label, work))
@@ -285,9 +291,10 @@ async function test() {
     assert.equal(spec.maxDepth, 1)
     assert.equal(spec.delivery, 'caller')
     assert.equal(spec.prompt.length, 1)
-    assertObjectJsonSchema(spec.outputSchema)
-    assert.deepEqual(validateJsonSchemaValue(spec.outputSchema, submitted), [])
-    assert.ok(validateJsonSchemaValue(spec.outputSchema, { ...submitted, status: 'ACCEPT' }).length)
+    assert.equal(spec.outputSchema, undefined)
+    assert.match(spec.prompt[0].text, /ONLY one JSON object/)
+    assert.ok(spec.prompt[0].text.includes('"SUBMITTED"'))
+    assert.ok(spec.prompt[0].text.includes('"evidence"'))
     assert.deepEqual(spec.agentOptions, operator)
     assert.match(spec.prompt[0].text, /Return exact text/)
     const child = agent(spec.childId, 1)
@@ -409,7 +416,9 @@ async function test() {
     a.end()
   }
   for (const stopReason of ['error', 'refusal', 'aborted', 'max-tokens', 'unknown']) {
-    launch = async () => ({ result: Promise.resolve({ stopReason, structured: submitted }) })
+    launch = async () => ({
+      result: Promise.resolve({ stopReason, output: [{ type: 'text', text: JSON.stringify(submitted) }] }),
+    })
     await reject(unpack(await a.call(label, work)))
     a.end()
   }
@@ -757,7 +766,7 @@ async function test() {
   const clear = launch
   launch = async (spec) => {
     const result = await clear(spec)
-    return complete({ ...submitted, ...(spec.outputSchema.properties.finding ? { finding: 'MAJOR' } : {}) })
+    return complete({ ...submitted, ...(spec.prompt[0].text.includes('"finding"') ? { finding: 'MAJOR' } : {}) })
   }
   const major = unpack(await a.call(label, { ...work, risk: 'high' }))
   await a.call('duet_verify', { orderId: major.orderId })
@@ -1074,7 +1083,7 @@ async function test() {
       enabled = false
       c.emit('settings/document-updated', 'dsh-duet', 3)
       assert.equal(stops, 0)
-      ended.resolve({ stopReason: 'completed', structured: submitted })
+      ended.resolve(resultOutput(submitted))
     } else controller.abort()
     await pending
     assert.equal(stops, disable ? 0 : 1)
