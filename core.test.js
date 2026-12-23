@@ -4,7 +4,7 @@ import { mkdtemp, realpath, symlink, writeFile, rm } from 'node:fs/promises'
 import { join, dirname, basename } from 'node:path'
 import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
-import { Circuit, ResourceQueue, invalidate, newTurn, reserve, watch } from './scheduler.js'
+import { Circuit, ResourceQueue, invalidate, newTurn, planWave, reserve, watch } from './scheduler.js'
 import { Ledger, excerpt, usageOf, timeline } from './ledger.js'
 test('calendar series includes empty intervals, partial usage and ISO cross-year weeks', () => {
   const now = new Date(2021, 0, 1)
@@ -28,7 +28,7 @@ test('calendar series includes empty intervals, partial usage and ISO cross-year
 })
 import { workspace, preflight } from './workspace.js'
 import { dashboard, register } from './dashboard.js'
-import { prepare, observe, writeTargets } from './protocol.js'
+import { prepare, report, writeTargets } from './protocol.js'
 import { policy, modelFault, heartbeat } from './scheduler.js'
 
 test('dispatch ceiling respects host and user; invalid preferences fall back', () => {
@@ -73,7 +73,7 @@ async function temporary(t, prefix) {
   return root
 }
 
-test('required skills are tracked for reporting', () => {
+test('context-only answers do not require ceremonial tool calls', () => {
   const job = prepare({
     goal: 'read',
     plan: 'inspect',
@@ -83,9 +83,9 @@ test('required skills are tracked for reporting', () => {
     evidence: 'line',
     skills: ['example'],
   })
-  assert.ok(job.missing.has('example'))
-  observe(job, { name: 'skill', arguments: { name: 'example' } }, { isError: false })
-  assert.equal(job.missing.size, 0)
+  assert.match(job.prompt, /example/)
+  const structured = { status: 'SUBMITTED', reason: 'from context', evidence: 'provided line 1' }
+  assert.equal(report(job, { stopReason: 'completed', structured }).status, 'SUBMITTED')
 })
 
 test('restart preserves unresolved evidence and preferences without replay', async (t) => {
@@ -189,6 +189,18 @@ test('5 per turn, dependency gate and transitive version invalidation', () => {
   assert.equal(b.stop.signal.aborted, true)
   assert.equal(t.active.get('1').stop.signal.aborted, false)
 })
+test('cancelled plan nodes block descendants without replay or deadlock', () => {
+  const t = newTurn()
+  const root = { key: 'a', goal: 'check a' }
+  const tasks = [{ key: 'c', goal: 'check c', after: ['b'] }, { key: 'b', goal: 'check b', after: ['a'] }, root]
+  const [{ node }] = planWave(t, tasks).ready
+  reserve(t, { taskKey: 'a', scope: ['READ_ONLY'] }, 'order', 1, node)
+  assert.deepEqual(planWave(t, []).waiting, ['b', 'c'])
+  t.active.delete('order')
+  assert.deepEqual(planWave(t, []), { ready: [], waiting: [], blocked: ['a', 'b', 'c'] })
+  assert.equal(planWave(t, [{ ...root, key: 'fresh' }]).ready.length, 1)
+  assert.throws(() => planWave(t, Array(13).fill(root)), /large/)
+})
 test('transient retry budget, no replay after effects, quota not retried', async () => {
   let now = 0,
     tries = 0
@@ -282,13 +294,13 @@ test('temporary real Git checkout: sibling worktree, target collisions and symli
   const other = { ctx: { get: () => ({ host: () => undefined, ensure: () => dirname(root) }) } }
   const sub = await mkdtemp(join(root, 'child-'))
   const nested = { ctx: { get: () => ({ host: () => undefined, ensure: () => sub }) } }
-  const external = await workspace(nested, { scope: ['../a', join(root, 'a')] }, signal, true)
+  const external = await workspace(nested, { scope: ['../a', join(root, 'a')] }, signal)
   assert.deepEqual(external.files, [join(root, 'a')])
   assert.deepEqual(external.keys, ws.keys)
-  assert.ok((await preflight(external, signal)).has(join(root, 'a')))
+  assert.equal((await preflight(external, signal)).size, 0)
   await writeFile(join(root, 'a'), 'user edit')
-  await assert.rejects(preflight(external, signal), /Existing changes/)
-  const fromOutside = await workspace(other, { scope: [join(root, 'a')] }, signal, true)
+  assert.equal((await preflight(external, signal)).size, 0)
+  const fromOutside = await workspace(other, { scope: [join(root, 'a')] }, signal)
   await assert.rejects(preflight(fromOutside, signal), /Existing changes/)
   await assert.rejects(preflight(ws, signal), /Existing changes/)
   await symlink('a', join(root, 'alias'))
@@ -334,9 +346,9 @@ test('a failover keeps separate model usage and original review id', () => {
   l.close()
 })
 
-test('Full Access coding tracks extra files and both move targets; reads stay read-only', () => {
+test('track both move targets independent of host preset', () => {
   const order = { goal: 'a', plan: 'b', scope: ['a'], constraints: 'c', acceptance: 'd', evidence: 'e' }
-  const job = prepare({ ...order, requiredTools: ['apply_patch'] }, false, true)
+  const job = prepare({ ...order, requiredTools: ['apply_patch'] })
   job.cwd = '/project'
   const edit = (file_path) => ({ name: 'edit', arguments: { file_path } })
   const patch = (header) => ({ name: 'apply_patch', arguments: { input: `*** Begin Patch\n${header}\n*** End Patch` } })

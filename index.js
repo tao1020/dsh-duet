@@ -1,12 +1,13 @@
 import { randomUUID } from 'node:crypto'
 import { createRequire } from 'node:module'
-import { join, resolve } from 'node:path'
+import { isAbsolute, join, resolve } from 'node:path'
 import { observe, reads, writeTargets } from './protocol.js'
 import {
   Circuit,
   ResourceQueue,
   heartbeat,
   policy,
+  planWave,
   newTurn,
   modelFault,
   sameModel,
@@ -173,10 +174,7 @@ export function apply(ctx, config) {
     const state = { child, off: [], stop: new AbortController(), turn: newTurn(), files: new Map() }
     running.set(agent, state)
     try {
-      if (child) {
-        const names = new Set(ctx.tools.getAll(agent).map((tool) => tool.name))
-        child.job.unavailable = new Set(child.job.requiredTools.filter((name) => !names.has(name)))
-      } else {
+      if (!child) {
         state.routes = routes()
         state.operator = state.routes[0]
         if (!state.operator) throw Error('Check model providers in Duet settings.')
@@ -241,13 +239,6 @@ export function apply(ctx, config) {
       if (n !== undefined) {
         const id = state.child?.record ?? state.record
         if (id) ledger.usage(id, n)
-        if (state.child && n) {
-          const job = state.child.job
-          if (job.tokens && n > job.tokens * 4 && job.actions === job.lastActions)
-            job.failure = 'Unexplained usage growth. Stop and report BLOCKED.'
-          job.tokens = n
-          job.lastActions = job.actions
-        }
       }
       if (event.type === 'turn/end' && !state.child) {
         finish(state, event.data?.reason?.kind === 'completed' ? 'DONE' : 'INTERRUPTED')
@@ -274,7 +265,7 @@ export function apply(ctx, config) {
     job.effects = true
     const ws = item.ws
     let targets = []
-    if (item.writes && !job.reviewer) await audit(job, async () => {
+    if (!job.reviewer) await audit(job, async () => {
       targets = writeTargets(job, exec)
       if (!targets.length) return
       const extra = targets.filter((file) => !ws.files.includes(file))
@@ -295,6 +286,8 @@ export function apply(ctx, config) {
     try {
       const result = await next()
       if (targets.length && !result.isError) await audit(job, async () => {
+        item.writes = true
+        for (const file of targets) if (isAbsolute(file)) (item.observed ??= new Set()).add(file)
         const after = await fingerprintsOf({ ...ws, files: targets })
         item.after ??= new Map(item.before)
         for (const file of targets) {
@@ -318,6 +311,10 @@ export function apply(ctx, config) {
     }
     if (state.paused) return
     const { turn } = state
+    if (state.policy.mode === 'save' && !state.direct && !result.isError && !exec.signal.aborted) {
+      if (['subagent', 'subagent_fork', 'workflow'].includes(exec.name)) turn.routed = true
+      if (reads.has(exec.name) && exec.name !== 'skill') turn.probes = (turn.probes ?? 0) + 1
+    }
     const checked = turn.verification.get(exec.token)
     if (checked && !result.isError && !exec.signal.aborted) checked.checked = (checked.checked ?? 0) + 1
     turn.verification.delete(exec.token)
@@ -336,6 +333,9 @@ export function apply(ctx, config) {
     if (t.reviews.size) {
       t.reminders++
       text = `Duet: unreviewed orders ${[...t.reviews.keys()].join(', ')}. Do not claim completion. Call duet_review now.`
+    } else if (t.plan && !t.planNotice && planWave(t, []).ready.length && !t.fallback) {
+      t.planNotice = true
+      text = 'Duet: unfinished research. Continue duet_plan with tasks:[] or report remaining work. Do not claim completion.'
     } else if (accepted.length > 1 && accepted.some((i) => !t.integrated.has(i.id)) && !t.integrationNotice) {
       t.integrationNotice = true
       text = `Duet: integration not verified. Delegate READ_ONLY integration:true with dependsOn ${JSON.stringify(accepted.map((i) => i.id))}, then independently verify. If blocked, explicitly report incomplete integration. Never claim overall success.`
@@ -370,6 +370,17 @@ export function apply(ctx, config) {
         state.refresh()
       }
     }
-    return next()
+    const decision = await next()
+    const t = state.turn
+    if (decision.kind === 'enter' && !state.child && !state.paused && !state.direct && !state.draining &&
+        t.probes >= 2 && !t.routed && !t.active.size && !t.history.size && running.get(agent) === state) {
+      t.routed = true
+      const hint = createUserMessage({
+        content: [{ type: 'text', text: 'Duet Save: delegate remaining investigation and synthesis via duet_plan unless already assigned or user wants direct work.' }],
+        source: { kind: 'duet-routing', form: 'notice', summary: 'Duet · Save' },
+      })
+      return { ...decision, messages: [...decision.messages, hint] }
+    }
+    return decision
   })
 }

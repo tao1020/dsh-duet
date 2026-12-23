@@ -50,7 +50,6 @@ export function dashboard(runtime, config, request) {
       sessions: pilots.map(([a, s]) => ({
         session: a.id,
         pilot: a.model.current(),
-        permission: a.ctx.get('permissionPresets')?.current(a.session),
         tools: ctx.tools.getAll(a).map((t) => t.name),
         direct: s.direct ?? false,
         policy: s.policy,

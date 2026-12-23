@@ -88,9 +88,65 @@ export function newTurn() {
   }
 }
 
-export function reserve(turn, order, id, limit = 5) {
+// A plan lives for one turn. Bind nodes to order IDs, never to a later reuse of a key.
+export function planWave(turn, tasks) {
+  if (tasks.length) {
+    if (tasks.length > 12) throw Error('Plan too large.')
+    const nodes = new Map()
+    for (const { key, goal, after = [], history } of tasks) {
+      if (
+        typeof key !== 'string' ||
+        !/^[\w.-]{1,64}$/.test(key) ||
+        nodes.has(key) ||
+        turn.versions.has(key) ||
+        typeof goal !== 'string' ||
+        !goal.trim() ||
+        !Array.isArray(after) ||
+        new Set(after).size !== after.length
+      )
+        throw Error('Invalid or reused plan key, goal or dependencies.')
+      nodes.set(key, { key, goal, after, history })
+    }
+    const sorted = new Map()
+    while (sorted.size < nodes.size) {
+      const before = sorted.size
+      for (const node of nodes.values())
+        if (node.after.every((k) => sorted.has(k))) sorted.set(node.key, node)
+      if (before === sorted.size) throw Error('Unknown dependency or cycle.')
+    }
+    if (turn.plan && planWave(turn, []).ready.length)
+      throw Error('Finish the current plan with tasks:[] first.')
+    if (turn.plan && (turn.active.size || turn.reviews.size)) throw Error('Review the previous plan first.')
+    turn.plan = sorted
+    turn.planNotice = false
+  }
+  if (!turn.plan) throw Error('Supply tasks to start a plan.')
+  const ready = [],
+    waiting = [],
+    blocked = []
+  const failed = new Set()
+  for (const node of turn.plan.values()) {
+    if (node.id) {
+      const item = turn.history.get(node.id)
+      if (turn.active.has(node.id) || turn.reviews.has(node.id) || item?.decision === 'ACCEPT') continue
+      failed.add(node.key)
+      blocked.push(node.key)
+      continue
+    }
+    const deps = node.after.map((k) => turn.history.get(turn.plan.get(k).id))
+    if (turn.versions.has(node.key) || node.after.some((k) => failed.has(k))) {
+      failed.add(node.key)
+      blocked.push(node.key)
+    } else if (deps.every((d) => d?.decision === 'ACCEPT')) ready.push({ node, deps })
+    else waiting.push(node.key)
+  }
+  return { ready, waiting, blocked }
+}
+
+export function reserve(turn, order, id, limit = 5, node) {
   if (turn.active.size >= limit) throw Error(`Duet: limit ${limit}. Wait for an available slot.`)
-  if (turn.reviews.size) throw Error('Duet: review outstanding reports before dispatch.')
+  if (turn.reviews.size && (!node || [...turn.reviews.values()].some((r) => !r.planned)))
+    throw Error('Duet: review outstanding reports before dispatch.')
   const dependencies = order.dependsOn ?? []
   if (dependencies.some((key) => turn.history.get(key)?.decision !== 'ACCEPT')) {
     throw Error('Duet: dependency missing or not accepted. Resolve it before dispatch.')
@@ -108,6 +164,10 @@ export function reserve(turn, order, id, limit = 5) {
     turn.versions.set(key, version)
   }
   const item = { key, version, id, dependencies, stop: new AbortController(), started: Date.now() }
+  if (node) {
+    item.planned = true
+    node.id = id
+  }
   turn.active.set(id, item)
   return item
 }
