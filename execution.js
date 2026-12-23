@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto'
-import { prepare, report, reportSchema, reviewerSchema } from './protocol.js'
+import { prepare, report } from './protocol.js'
 import { heartbeat, watch, modelFault, sameModel } from './scheduler.js'
 import { preflight, workspace, fingerprintsOf } from './workspace.js'
 
@@ -59,7 +59,6 @@ async function activate(runtime, parent, item, route, job, outer, role, record) 
           label: `Duet · ${role} · ${item.key.slice(0, 32)}`,
           maxDepth: ctx.subagents.resolveMaxDepth(),
           agentOptions: { ...route },
-          outputSchema: job.reviewer ? reviewerSchema : reportSchema,
           prompt: [{ type: 'text', text: job.prompt }],
         })
         return await collect(child, signal, job)

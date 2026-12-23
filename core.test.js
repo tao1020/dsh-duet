@@ -28,7 +28,7 @@ test('calendar series includes empty intervals, partial usage and ISO cross-year
 })
 import { workspace, preflight } from './workspace.js'
 import { dashboard, register } from './dashboard.js'
-import { prepare, report, writeTargets } from './protocol.js'
+import { parseReportOutput, prepare, report, writeTargets } from './protocol.js'
 import { policy, modelFault, heartbeat } from './scheduler.js'
 
 test('dispatch ceiling respects host and user; invalid preferences fall back', () => {
@@ -84,8 +84,38 @@ test('context-only answers do not require ceremonial tool calls', () => {
     skills: ['example'],
   })
   assert.match(job.prompt, /example/)
-  const structured = { status: 'SUBMITTED', reason: 'from context', evidence: 'provided line 1' }
-  assert.equal(report(job, { stopReason: 'completed', structured }).status, 'SUBMITTED')
+  const data = { status: 'SUBMITTED', reason: 'from context', evidence: 'provided line 1' }
+  assert.equal(
+    report(job, { stopReason: 'completed', output: [{ type: 'text', text: JSON.stringify(data) }] }).status,
+    'SUBMITTED',
+  )
+})
+
+test('report JSON is read from final assistant text, including fenced or surrounded output', () => {
+  const job = prepare({
+    goal: 'inspect',
+    plan: 'check',
+    constraints: 'no changes',
+    scope: ['READ_ONLY'],
+    acceptance: 'ok',
+    evidence: 'list',
+  })
+  const data = { status: 'SUBMITTED', reason: 'checked', evidence: 'file.js:1' }
+  const output = (text) => ({ stopReason: 'completed', output: [{ type: 'text', text }] })
+  for (const text of [
+    JSON.stringify(data),
+    '```json\n' + JSON.stringify(data) + '\n```',
+    'Result follows:\n' + JSON.stringify(data) + '\nDone.',
+  ]) {
+    assert.equal(parseReportOutput(output(text)).status, 'SUBMITTED')
+    assert.equal(report(job, output(text)).status, 'SUBMITTED')
+  }
+  assert.equal(parseReportOutput(output('not json')), undefined)
+  assert.equal(report(job, output('not json')).status, 'BLOCKED')
+  assert.equal(report(job, { stopReason: 'error', output: output(JSON.stringify(data)).output }).status, 'BLOCKED')
+  assert.ok(job.prompt.includes('ONLY one JSON object'))
+  assert.ok(!job.prompt.includes('structured_output'))
+  assert.ok(prepare({ goal: 'review', scope: ['READ_ONLY'] }, true).prompt.includes('"finding"'))
 })
 
 test('restart preserves unresolved evidence and preferences without replay', async (t) => {
