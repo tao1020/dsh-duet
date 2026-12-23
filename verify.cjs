@@ -65,14 +65,16 @@ async function test() {
     },
   })
   let preset = 'auto'
-  provide('permissionPresets', { current: () => preset })
+  provide('permissionPresets', { current: () => { throw Error('Duet must not inspect host permissions') } })
   provide('jobs', {
     get: (id, owner) => ({ owner }),
     kill: () => 'requested',
     wait: async () => ({ status: 'killed' }),
   })
   let launch
-  provide('subagents', { resolveMaxDepth: () => 1, startActivation: (spec) => launch(spec) })
+  let forkAvailable = false
+  provide('subagents', { resolveMaxDepth: () => 1, startActivation: (spec) => launch(spec),
+    getProvider: name => name === 'fork' && forkAvailable ? { inheritsParentContext: true } : undefined })
   await c.plugin(host('@deepseek-ai/dsh-tools').default)
   await c.plugin(host('@deepseek-ai/dsh-tool-registry-native'))
   let runs = 0
@@ -222,20 +224,61 @@ async function test() {
   assert.equal(runs, 0)
   console.log('PASS Pilot retains host tools and late registrations without quotas')
   let count = 0
-  for (const key of Object.keys(work)) {
-    const incomplete = { ...work }
-    delete incomplete[key]
-    assert.ok((await a.call(label, incomplete)).isError)
-    assert.ok((await a.call(label, { ...work, [key]: key === 'scope' ? [] : '  ' })).isError)
-  }
-  for (const scope of [['../secret'], ['/tmp/file'], ['READ_ONLY', 'a'], ['*']])
+  assert.ok((await a.call(label, {})).isError)
+  assert.ok((await a.call(label, { goal: ' ' })).isError)
+  for (const scope of [['READ_ONLY', 'a'], ['*']])
     assert.ok((await a.call(label, { ...work, scope })).isError)
-  assert.ok((await a.call(label, { ...work, browser: [''] })).isError)
-  assert.ok((await a.call(label, { ...work, goal: 'a'.repeat(12000) })).isError)
+  assert.ok((await a.call(label, { goal: 'continue', history: true })).isError)
+  forkAvailable = true
+  const longGoal = 'a'.repeat(12500) + 'END'
+  for (const args of [{ goal: 'summarize' }, { goal: longGoal, history: true, scope: ['../outside'], references: ['/ref'] }]) {
+    let request
+    launch = async spec => { request = spec; return complete({ ...submitted, evidence: 'x'.repeat(9100) }) }
+    const r = unpack(await a.call(label, args))
+    assert.equal(request.provider, args.history ? 'fork' : 'spawn')
+    assert.ok(request.prompt[0].text.includes(args.goal))
+    assert.equal(request.parent, a)
+    assert.deepEqual(request.agentOptions, operator)
+    assert.equal(r.status, 'SUBMITTED')
+    assert.equal(JSON.parse(text(await a.call('duet_evidence', { orderId: r.orderId }))).evidence.length, 9100)
+    assert.match(text(await a.call(review, { orderId: r.orderId, decision: 'ACCEPT' })), /^ACCEPT/)
+    a.end()
+  }
   assert.equal(a.notices.length, 0)
   await a.stop()
   assert.equal(a.notices.length, 0)
-  console.log('PASS six required fields, empty values, invalid scopes, oversized and unauthorized orders')
+  console.log('PASS single-field orders, optional fork, long context and compact review')
+  const ask = { status: 'CLARIFY', reason: 'Which branch? ' + 'x'.repeat(240) + 'Which tests?', evidence: 'Found scripts: unit, integration' }
+  const answer = (agent, r, assessment = 'Use main and unit tests') =>
+    agent.call(review, { orderId: r.orderId, decision: 'ANSWER', assessment })
+  const promptsQA = []
+  launch = async spec => {
+    promptsQA.push(spec.prompt[0].text)
+    assert.deepEqual(validateJsonSchemaValue(spec.outputSchema, ask), [])
+    return complete(promptsQA.length === 1 ? ask : submitted)
+  }
+  const question = unpack(await a.call(label, work))
+  assert.equal(question.status, 'CLARIFY')
+  assert.equal(question.reason, ask.reason)
+  assert.ok((await a.call(review, verdict(question))).isError)
+  assert.ok((await answer(a, question, ' ')).isError)
+  const resumed = unpack(await answer(a, question))
+  assert.equal(resumed.orderId, question.orderId)
+  assert.equal(resumed.status, 'SUBMITTED')
+  for (const fragment of [work.goal, work.constraints, ask.reason, ask.evidence, 'Use main and unit tests'])
+    assert.ok(promptsQA[1].includes(fragment))
+  assert.ok((await answer(a, question)).isError)
+  assert.equal(promptsQA.length, 2)
+  assert.match(text(await a.call(review, verdict(resumed))), /^ACCEPT/)
+  a.end()
+  launch = async () => complete(ask)
+  const twice = unpack(await a.call(label, work))
+  const stillMissing = unpack(await answer(a, twice))
+  assert.equal(stillMissing.status, 'BLOCKED')
+  assert.ok((await answer(a, twice)).isError)
+  assert.match(text(await a.call(review, verdict(stillMissing, 'INVESTIGATE'))), /not accepted/)
+  a.end()
+  console.log('PASS one bundled clarification, original context, no duplicate answer or question loop')
   launch = async (spec) => {
     count++
     assert.equal(spec.provider, 'spawn')
@@ -341,9 +384,9 @@ async function test() {
     preset = end
     assert.equal(request.parent, a)
     assert.deepEqual(request.agentOptions, operator)
-    assert.equal(request.prompt[0].text.includes('inherited Full Access'), start === 'danger-full-access')
+    assert.doesNotMatch(request.prompt[0].text, /Full Access/)
     const reply = text(await a.call(review, verdict(r, 'INVESTIGATE')))
-    assert.equal(reply.includes('Full Access'), end === 'danger-full-access')
+    assert.doesNotMatch(reply, /Full Access/)
     a.end()
   }
   for (let i = 0; i < 2; i++) await reject(unpack(await a.call(label, { ...work, taskKey: 'fix' })), 'REWORK')
@@ -353,18 +396,15 @@ async function test() {
   a.status('idle')
   a.status('running')
   assert.deepEqual(new Set(a.names()), new Set(strict))
-  console.log('PASS inherited Full Access guidance, downgrade and repeated rework')
+  console.log('PASS host-only permissions and repeated rework')
   for (const data of [
     undefined,
-    submitted,
     { ...submitted, status: 'ACCEPT' },
     { ...submitted, evidence: '  ' },
     { ...submitted, reason: 'infeasible', status: 'BLOCKED' },
-    { ...submitted, evidence: 'x'.repeat(9000) },
   ]) {
     launch = async () => complete(data)
     const r = unpack(await a.call(label, work))
-    assert.ok(r.evidence.length <= 8000)
     await reject(r, 'REWORK')
     a.end()
   }
@@ -476,6 +516,18 @@ async function test() {
   assert.match(exit.reason, /exit code: 1/)
   await reject(exit)
   assert.deepEqual(actions, ['target.js', 'check', 'fail', 'check'])
+  launch = async (spec) => {
+    const child = agent(spec.childId, 1)
+    child.status('running')
+    await child.call('bash', { command: 'check' })
+    child.status('idle')
+    await child.dispose()
+    return complete(ask)
+  }
+  const lateQuestion = unpack(await a.call(label, order))
+  assert.ok((await answer(a, lateQuestion)).isError)
+  await reject(lateQuestion)
+  assert.equal(actions.length, 5)
   for (const command of ['slow', 'timeout']) {
     launch = async (spec) => {
       const child = agent(spec.childId, 1)
@@ -572,6 +624,103 @@ async function test() {
     assert.match(text(await a.call(review, verdict(unpack(r.result)))), /^ACCEPT/)
   console.log('PASS native six-call batch, five simultaneous mock activations and five independent verdicts')
   a.end()
+  const scout = agent('scout')
+  strategy = 'save'
+  scout.status('running')
+  assert.ok(scout.names().includes('duet_plan'))
+  strategy = 'balanced'
+  const step = (agent) => c.waterfall(scopeTarget(agent), 'agent/pre-step',
+    { agent, modelSelection: pilot }, async () => ({ kind: 'enter', messages: [], startsRequestSeries: true }))
+  assert.equal((await step(scout)).messages.length, 0)
+  await scout.call('read')
+  assert.equal((await step(scout)).messages.length, 0)
+  await scout.call('read')
+  const hint = await step(scout)
+  assert.equal(hint.startsRequestSeries, true)
+  assert.match(hint.messages[0]?.content[0].text ?? '', /duet_plan/)
+  assert.equal((await step(scout)).messages.length, 0)
+  assert.ok(!a.names().includes('duet_plan'))
+  const plan = (tasks) => scout.call('duet_plan', { tasks })
+  const x = { key: 'x', goal: 'Inspect index.js:1' }
+  const y = { key: 'y', goal: 'Inspect scheduler.js:1' }
+  const z = { key: 'z', goal: 'Cross-check results', after: ['x'] }
+  forkAvailable = false
+  assert.ok((await plan([x, { ...z, history: true }])).isError)
+  forkAvailable = true
+  for (const invalid of [[x, x], [z], [{ ...x, after: ['z'] }, z], [{ ...x, goal: ' ' }]])
+    assert.ok((await plan(invalid)).isError)
+  peak = 0
+  const start = launch
+  const seenPrompts = []
+  launch = async (spec) => {
+    seenPrompts.push(spec.prompt[0].text)
+    const activation = await start(spec)
+    if (spec.provider === 'fork') return complete({ ...submitted, reason: 'r'.repeat(210) + 'Risk: untested', evidence: 'x'.repeat(400) + submitted.evidence })
+    return activation
+  }
+  const wave = unpack(await plan([z, { ...x, history: true }, y, { ...z, key: 'w', after: ['y'] }]))
+  assert.deepEqual(wave.results.map(r => r.key), ['x', 'y'])
+  const compact = wave.results[0]
+  assert.equal(compact.evidence.length, 96)
+  assert.equal(compact.moreEvidence, true)
+  assert.match(compact.reason, /Risk: untested/)
+  const search = async query => JSON.parse(text(await scout.call('duet_evidence', { orderId: compact.orderId, query })))
+  assert.match((await search('index.js')).matches[0].excerpt, /index.js:1 checked/)
+  assert.deepEqual((await search('no such file')).matches, [])
+  assert.equal((await search('x')).more, true)
+  assert.equal(seenPrompts.length, 2)
+  assert.match(text(await scout.call(review, verdict(wave.results[0]))), /^ACCEPT/)
+  const next = unpack(await plan([]))
+  assert.deepEqual(next.results.map(r => r.key), ['z'])
+  assert.ok((await scout.call(label, { ...work, taskKey: 'x', version: 2 })).isError)
+  assert.match(seenPrompts[2], /x{400}index.js:1 checked/)
+  assert.match(text(await scout.call(review, verdict(wave.results[1], 'REWORK'))), /not accepted/)
+  assert.match(text(await scout.call(review, verdict(next.results[0]))), /^ACCEPT/)
+  assert.deepEqual(unpack(await plan([])).blocked, ['y', 'w'])
+  assert.equal(seenPrompts.length, 3)
+  const many = Array.from({ length: 6 }, (_, i) => ({ ...x, key: `p${i}` }))
+  const first = unpack(await plan(many))
+  assert.deepEqual(first.queued, ['p5'])
+  assert.equal(first.results.length, 5)
+  const accept = acceptKeys => scout.call(review, { decision: 'ACCEPT', acceptKeys })
+  const keys = first.results.map(r => r.key)
+  for (const invalid of [[], ['p0', 'p0'], ['p0', 'p5'], ['p0', 'missing']]) assert.ok((await accept(invalid)).isError)
+  const vetoBatch = c.on('tools/post-execute', (exec, res, next) => {
+    if (exec.name === review) throw Error('deny batch')
+    return next()
+  })
+  assert.ok((await accept(keys)).isError)
+  vetoBatch()
+  assert.equal(text(await accept(keys)), 'ACCEPT: 5')
+  assert.ok((await accept(keys)).isError)
+  await scout.stop()
+  await scout.stop()
+  assert.equal(scout.notices.length, 1)
+  assert.ok((await plan([{ ...x, key: 'replace' }])).isError)
+  const last = unpack(await plan([]))
+  assert.deepEqual(last.results.map(r => r.key), ['p5'])
+  assert.match(text(await scout.call(review, verdict(last.results[0]))), /^ACCEPT/)
+  assert.equal(unpack(await plan([])).results.length, 0)
+  launch = async () => complete(ask)
+  const pending = unpack(await plan([{ ...x, key: 'qa' }, { ...z, key: 'afterQA', after: ['qa'] }])).results[0]
+  assert.ok((await accept(['qa'])).isError)
+  assert.deepEqual(unpack(await plan([])).waiting, ['afterQA'])
+  launch = async () => complete(submitted)
+  const clarified = unpack(await answer(scout, pending))
+  assert.deepEqual(unpack(await plan([])).waiting, ['afterQA'])
+  assert.match(text(await scout.call(review, verdict(clarified))), /^ACCEPT/)
+  const dependent = unpack(await plan([])).results[0]
+  assert.equal(dependent.key, 'afterQA')
+  assert.match(text(await scout.call(review, verdict(dependent))), /^ACCEPT/)
+  scout.end()
+  assert.ok((await plan([])).isError)
+  await scout.call('subagent')
+  await scout.call('read')
+  await scout.call('read')
+  assert.equal((await step(scout)).messages.length, 0)
+  scout.status('idle')
+  await scout.dispose()
+  console.log('PASS Save nudge once, DAG validation, gated steps, independent progress and reset')
   const prompts = []
   launch = async (spec) => {
     prompts.push(spec.prompt[0].text)
@@ -589,8 +738,13 @@ async function test() {
       evidence: prompts.length === 1 ? 'execution-marker' : 'independent findings',
     })
   }
-  const high = unpack(await a.call(label, { ...work, risk: 'high' }))
+  const reviewLaunch = launch
+  launch = async () => complete(ask)
+  const highQuestion = unpack(await a.call(label, { ...work, risk: 'high' }))
+  launch = reviewLaunch
+  const high = unpack(await answer(a, highQuestion))
   assert.equal(prompts.length, 3)
+  assert.ok(prompts.every(p => p.includes('Use main and unit tests')))
   assert.ok(!prompts[1].includes('execution-marker'))
   assert.ok(prompts[2].includes('execution-marker'))
   assert.equal(high.degraded, false)
@@ -628,7 +782,11 @@ async function test() {
   }
   await a.stop()
   assert.match(a.notices.at(-1).content[0].text, /integration not verified/)
+  const integrate = launch
+  let integrationPrompt
+  launch = async spec => { integrationPrompt = spec.prompt[0].text; return integrate(spec) }
   const integrated = unpack(await a.call(label, { ...work, integration: true, dependsOn }))
+  assert.ok(integrationPrompt.includes(submitted.evidence))
   assert.ok((await a.call(review, verdict(integrated))).isError)
   await a.call('duet_verify', { orderId: integrated.orderId })
   await a.call('read')
@@ -754,9 +912,9 @@ async function test() {
   assert.equal(JSON.parse(text(full)).evidence.length, 2000)
   await a.call(review, verdict(short))
   const missing = unpack(await a.call(label, { ...work, requiredTools: ['missing'] }))
-  assert.match(missing.reason, /missing/)
-  await reject(missing)
-  console.log('PASS on-demand evidence and missing tool preflight')
+  assert.equal(missing.status, 'SUBMITTED')
+  assert.match(text(await a.call(review, verdict(missing))), /^ACCEPT/)
+  console.log('PASS on-demand evidence and optional tool hints')
   runs = 0
   a.end()
   a.status('idle')

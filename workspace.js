@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { realpath, lstat } from 'node:fs/promises'
-import { join, resolve, relative, isAbsolute, sep, dirname, parse } from 'node:path'
+import { join, resolve, relative, isAbsolute, sep, dirname } from 'node:path'
 import { targetName } from './protocol.js'
 
 const run = promisify(execFile)
@@ -35,7 +35,7 @@ async function checkout(cwd, signal) {
   const common = (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], signal)).trim()
   return { root: path, common: await realpath(common) }
 }
-export async function workspace(parent, order, signal, external = false) {
+export async function workspace(parent, order, signal) {
   const wd = parent.ctx.get('workingDirectory')
   if (wd?.host(parent.session)) throw Error('Duet: remote workspaces need native execution.')
   const base = await realpath(wd ? await wd.ensure(parent, signal) : process.cwd())
@@ -55,8 +55,8 @@ export async function workspace(parent, order, signal, external = false) {
     const list = await git(base, ['worktree', 'list', '--porcelain', '-z'], signal)
     if (!list.split('\0').includes(`worktree ${cwd}`)) throw Error('Worktree is not registered.')
   }
-  const files = [...new Set(order.scope.filter((f) => f !== 'READ_ONLY' && f !== 'PLUGINS')
-    .map((f) => targetName(cwd, f, external && !order.worktree)))]
+  const files = [...new Set((order.scope ?? []).filter((f) => f !== 'READ_ONLY' && f !== 'PLUGINS')
+    .map((f) => targetName(cwd, f)))]
   const keys = (order.resources ?? []).map((s) => 'resource:' + s.trim().toLowerCase())
   if (order.worktree) keys.push('tree:' + cwd)
   for (const file of files) {
@@ -71,7 +71,9 @@ export async function workspace(parent, order, signal, external = false) {
 export async function fingerprintsOf(ws) {
   const fingerprints = new Map()
   for (const file of ws.files) {
-    let dir = isAbsolute(file) ? parse(file).root : ws.cwd
+    // External paths are lock keys only. Never probe them with plugin privileges.
+    if (isAbsolute(file)) continue
+    let dir = ws.cwd
     for (const part of relative(dir, resolve(ws.cwd, file)).split(sep)) {
       dir = join(dir, part)
       try {
@@ -108,6 +110,7 @@ export async function preflight(ws, signal, approved = new Map()) {
   const fingerprints = await fingerprintsOf(ws)
   const groups = new Map()
   for (const file of ws.files) {
+    if (isAbsolute(file)) continue
     if (fingerprints.has(file) && approved.get(file) === fingerprints.get(file)) continue
     const path = resolve(ws.cwd, file)
     const repo = await targetRepo(dirname(path), signal)
