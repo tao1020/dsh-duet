@@ -231,6 +231,17 @@ export function apply(ctx, config) {
     return next()
   })
   ctx.on('session/event', (session, event) => {
+    if (session.header.origin === 'subagent') {
+      const managed = pending.has(session.header.id)
+      const parent = event.type === 'turn/start' && [...running].some(([agent, state]) =>
+        agent.id === session.header.parentSession && !state.child && !state.paused && !state.draining)
+      try {
+        ledger.nativeEvent(session, event, parent, managed)
+      } catch (error) {
+        ctx.logger?.warn?.('Duet: native usage unavailable: ' + String(error))
+      }
+      if (!managed) return
+    }
     for (const [agent, state] of running) {
       if (agent.session !== session) continue
       if (event.type === 'turn/start' && !state.child && !state.paused) {
@@ -314,7 +325,7 @@ export function apply(ctx, config) {
     if (state.paused) return
     const { turn } = state
     if (state.policy.mode === 'save' && !state.direct && !result.isError && !exec.signal.aborted) {
-      if (['subagent', 'subagent_fork', 'workflow'].includes(exec.name)) turn.routed = true
+      if (['subagent', 'subagent_fork', 'workflow'].includes(exec.name)) turn.native = true
       if (reads.has(exec.name) && exec.name !== 'skill') turn.probes = (turn.probes ?? 0) + 1
     }
     const checked = turn.verification.get(exec.token)
@@ -375,10 +386,10 @@ export function apply(ctx, config) {
     const decision = await next()
     const t = state.turn
     if (decision.kind === 'enter' && !state.child && !state.paused && !state.direct && !state.draining &&
-        t.probes >= 2 && !t.routed && !t.active.size && !t.history.size && running.get(agent) === state) {
+        (t.native || t.probes >= 2) && !t.routed && !t.active.size && !t.history.size && running.get(agent) === state) {
       t.routed = true
       const hint = createUserMessage({
-        content: [{ type: 'text', text: 'Duet Save: delegate remaining investigation and synthesis via duet_plan unless already assigned or user wants direct work.' }],
+        content: [{ type: 'text', text: 'Duet Save: prefer duet_delegate or duet_plan for new work unless instructions require otherwise. Do not duplicate assigned work.' }],
         source: { kind: 'duet-routing', form: 'notice', summary: 'Duet · Save' },
       })
       return { ...decision, messages: [...decision.messages, hint] }

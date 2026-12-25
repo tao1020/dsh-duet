@@ -726,6 +726,7 @@ async function test() {
   await scout.call('subagent')
   await scout.call('read')
   await scout.call('read')
+  assert.match((await step(scout)).messages[0].content[0].text, /duet_delegate.*do not duplicate/i)
   assert.equal((await step(scout)).messages.length, 0)
   scout.status('idle')
   await scout.dispose()

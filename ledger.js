@@ -39,6 +39,7 @@ export function timeline(rows, period, now = new Date()) {
       Pilot: 0,
       Operator: 0,
       Reviewer: 0,
+      Native: 0,
       runs: 0,
       missing: 0,
       accepted: 0,
@@ -58,6 +59,41 @@ export function timeline(rows, period, now = new Date()) {
 }
 
 export class Ledger {
+  nativeTurns = new WeakMap()
+
+  // Observe only. Native agents may outlive their Pilot and never need order review.
+  nativeEvent(session, event, activeParent, managed) {
+    const { id, parentSession, origin } = session.header
+    if (origin !== 'subagent' || !id || !parentSession) return
+    if (event.type === 'turn/start') {
+      this.nativeTurns.delete(session)
+      if (activeParent && !managed) this.nativeTurns.set(session, {
+        id: `native:${id}:${event.seq}`, started: event.time, turn: event.data.turn,
+        tokens: 0, missing: false,
+      })
+      return
+    }
+    const row = this.nativeTurns.get(session)
+    if (!row) return
+    const n = usageOf(event)
+    if (n !== undefined) {
+      row.tokens += n ?? 0
+      row.missing ||= n === null
+      const source = event.data.message?.source
+      if (source?.provider && source.model) row.route ??= source
+    }
+    if (event.type !== 'turn/end') return
+    this.nativeTurns.delete(session)
+    this.transaction(() => {
+      if (this.db.prepare('SELECT 1 FROM detail WHERE id=?').get(row.id)) return
+      const route = row.route ?? { provider: '?', model: '?' }
+      this.begin(row.id, parentSession, 'Native', route, `Turn ${row.turn}`, row.started)
+      this.usage(row.id, row.tokens)
+      if (row.missing || !row.route) this.usage(row.id, null)
+      this.settle(row.id, event.data?.reason?.kind === 'completed' ? 'DONE' : 'INTERRUPTED', false, event.time)
+    })
+  }
+
   constructor(home) {
     if (home) mkdirSync(join(home, 'duet'), { recursive: true, mode: 0o700 })
     const db = (this.db = new DatabaseSync(home ? join(home, 'duet', 'history.sqlite') : ':memory:'))

@@ -23,7 +23,7 @@ export function pilotTools(runtime, parent, state, defineTool) {
   const { mode, limit } = state.policy
   const routing = {
     balanced: 'Handle small tasks yourself; delegate bulk work.',
-    save: 'Save Pilot tokens: delegate investigation through validation; inspect exceptions.',
+    save: 'Save Pilot tokens: prefer duet_delegate or duet_plan over native subagent tools for new work unless instructed otherwise.',
   }[mode]
   const capacity = () => Math.min(limit, runtime.ctx.subagents.maxActiveSubagents ?? limit)
   function checkHistory(history) {
