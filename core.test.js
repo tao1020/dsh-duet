@@ -6,6 +6,35 @@ import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { Circuit, ResourceQueue, invalidate, newTurn, planWave, reserve, watch } from './scheduler.js'
 import { Ledger, excerpt, usageOf, timeline } from './ledger.js'
+test('native turns are separate, scoped to Pilot, and counted once even on replay', () => {
+  const l = new Ledger()
+  const now = Date.now()
+  const header = { id: 'child', origin: 'subagent', parentSession: 'p' }
+  const start = { type: 'turn/start', time: now, seq: 6, data: { turn: 1 } }
+  const message = { type: 'assistant/message', data: {
+    message: { source: { provider: 'x', model: 'flash' } }, usage: { inputTokens: 7, outputTokens: 2 },
+  } }
+  function replay(parent, pending) {
+    const session = { header }
+    for (const event of [start, message, { type: 'assistant/attempt', data: {} },
+      { type: 'turn/end', time: now + 1, data: { reason: { kind: 'completed' } } }])
+      l.nativeEvent(session, event, parent, pending)
+  }
+  replay(false, false)
+  replay(true, true)
+  assert.equal(l.summary().history.length, 0)
+  replay(true, false)
+  replay(true, false)
+  for (const period of ['day', 'week', 'month']) {
+    const { history, timeline } = l.summary(period)
+    assert.equal(history.length, 1)
+    assert.equal(history[0].model, 'x/flash')
+    assert.equal(timeline.at(-1).Native, 9)
+    assert.equal(timeline.at(-1).missing, 1)
+    assert.equal(timeline.at(-1).Operator, 0)
+  }
+  l.close()
+})
 test('calendar series includes empty intervals, partial usage and ISO cross-year weeks', () => {
   const now = new Date(2021, 0, 1)
   const row = {

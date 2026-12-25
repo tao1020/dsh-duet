@@ -94,6 +94,7 @@ window.__ModuleLoader__.load({
       Pilot: '主模型',
       Operator: '副模型',
       Reviewer: '独立审查',
+      Native: '原生子代理',
       all: '全部',
       live: '进行中',
       attention: '需关注',
@@ -232,6 +233,7 @@ window.__ModuleLoader__.load({
       Pilot: 'Pilot',
       Operator: 'Operator',
       Reviewer: 'Reviewer',
+      Native: 'Native subagent',
       all: 'All',
       live: 'Live',
       attention: 'Needs attention',
@@ -1063,11 +1065,12 @@ window.__ModuleLoader__.load({
 .duet-dashboard .entry{border-block-end:1px solid var(--line)}.duet-dashboard .entry summary{display:grid;grid-template-columns:1fr auto;align-items:center;gap:.45rem 1rem;font-size:.9rem;padding:.85rem .25rem}.duet-dashboard .subject{grid-column:1/-1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.duet-dashboard .entry[open] .subject{white-space:normal}.duet-dashboard .subject:before{content:'›';display:inline-block;margin-right:.6rem}.duet-dashboard [open]>.rowTitle .subject:before{transform:rotate(90deg)}.duet-dashboard .badge{width:fit-content;background:var(--tint);padding:.16rem .55rem;border-radius:1rem;font-size:.79rem}.duet-dashboard .live{color:var(--Pilot)}.duet-dashboard .attention{border:1px dashed currentColor}.duet-dashboard .meta{padding:.8rem 1rem;background:var(--tint);border-radius:.6rem;margin-bottom:.7rem}.duet-dashboard pre{white-space:pre-wrap;font:inherit;user-select:text}
 @container duet (min-width:46rem){.duet-dashboard .plot{grid-template-columns:minmax(0,1fr) minmax(14rem,28%)}.duet-dashboard .plot aside{border-left:1px solid var(--line);padding-left:1.5rem}.duet-dashboard .entry summary{grid-template-columns:minmax(0,1fr) 6rem 7rem 8rem 8rem}.duet-dashboard .subject{grid-column:auto}.duet-dashboard .amount{text-align:end}}
 @container duet (max-width:30rem){.duet-dashboard .bars button{font-size:.65rem}.duet-dashboard .board{padding:.65rem}.duet-dashboard .bars button:nth-child(even):not(:last-child):not([aria-pressed=true]) small{visibility:hidden}}`
-        const roles = ['Pilot', 'Operator', 'Reviewer']
+        const roles = ['Pilot', 'Operator', 'Reviewer', 'Native']
         const dot = (role) =>
-          h('i', { className: 'dot', style: { background: `var(--${role})` }, 'aria-hidden': true })
+          h('i', { className: 'dot', style: { background: roleColor(role) }, 'aria-hidden': true })
+        const roleColor = (role) => role === 'Native' ? '#a855f7' : `var(--${role})`
         const number = (n) => n.toLocaleString()
-        const total = (b) => b.Pilot + b.Operator + b.Reviewer
+        const total = (b) => roles.reduce((sum, role) => sum + (b[role] ?? 0), 0)
         function segment(keys, value, choose, label, render = t) {
           return h(
             'div',
@@ -1088,7 +1091,7 @@ window.__ModuleLoader__.load({
           const label = (b) =>
             [
               b.period,
-              ...roles.map((k) => `${t(k)}: ${number(b[k])}`),
+              ...roles.map((k) => `${t(k)}: ${number(b[k] ?? 0)}`),
               b.missing ? t('incomplete') : '',
             ].join(' · ')
           return h(
@@ -1132,8 +1135,8 @@ window.__ModuleLoader__.load({
                         h('i', {
                           key: k,
                           style: {
-                            background: `var(--${k})`,
-                            height: (100 * b[k]) / max + '%',
+                            background: roleColor(k),
+                            height: (100 * (b[k] ?? 0)) / max + '%',
                             minHeight: b[k] ? 2 : 0,
                           },
                         }),
@@ -1161,7 +1164,7 @@ window.__ModuleLoader__.load({
                     'div',
                     { key: k, className: 'row spread' },
                     h('span', null, dot(k), t(k)),
-                    h('b', null, current.runs && (!current.missing || current[k]) ? number(current[k]) : '—'),
+                    h('b', null, current.runs && (!current.missing || current[k]) ? number(current[k] ?? 0) : '—'),
                   ),
                 ),
               ),
@@ -1383,7 +1386,7 @@ window.__ModuleLoader__.load({
                           'tr',
                           { key: JSON.stringify([r.period, r.role, r.model]) },
                           h('th', { scope: 'row' }, r.period),
-                          h('td', null, r.role),
+                          h('td', null, t(r.role)),
                           h('td', null, r.model),
                           h(
                             'td',
