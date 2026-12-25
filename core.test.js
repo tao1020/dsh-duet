@@ -6,6 +6,28 @@ import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { Circuit, ResourceQueue, invalidate, newTurn, planWave, reserve, watch } from './scheduler.js'
 import { Ledger, excerpt, usageOf, timeline } from './ledger.js'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+
+test('legacy dashboard recovers Native from the same period without double counting', () => {
+  const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
+  const load = ({ factory }) => factory(() => ({}))
+  const recover = runInNewContext(source.replace('factory(require) {', 'factory(require) { return recoverNative;'),
+    { window: { __ModuleLoader__: { load } } })
+  const period = '2026-12-25'
+  const rows = [{ period, role: 'Native', tokens: 52327337 }, { period, role: 'Native', tokens: 1 },
+    { period, role: 'Pilot', tokens: 53164122 }, { period: '2026-12-24', role: 'Native', tokens: 42 }]
+  const bucket = { period, Native: null, Pilot: 53164122, Operator: 1151317, runs: 52 }
+  const [fixed, zero, current, absent] = recover([bucket, { ...bucket, Native: 0 },
+    { ...bucket, Native: 5 }, { period }], rows)
+  assert.equal(fixed.Native + fixed.Pilot + fixed.Operator, 106642777)
+  assert.equal(fixed.runs, 52)
+  assert.equal(zero.Native, 0)
+  assert.equal(current.Native, 5)
+  assert.equal(absent.Native, 52327338)
+  assert.equal(bucket.Native, null)
+})
+
 test('native turns are separate, scoped to Pilot, and counted once even on replay', () => {
   const l = new Ledger()
   const now = Date.now()

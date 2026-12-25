@@ -4,6 +4,14 @@ window.__ModuleLoader__.load({
     const { createElement: h, useState, useId, useEffect, useRef, useSyncExternalStore } = require('react')
     const normalizeStrategy = (mode) => mode === 'balanced' ? 'balanced' : 'save'
     const ns = 'dsh-duet'
+    // A pre-Native host already includes these runs, but serializes their token sum as null.
+    function recoverNative(series, rows) {
+      return series.map((b) => Number.isFinite(b.Native) ? b : {
+        ...b,
+        Native: rows.reduce((sum, r) => r.period === b.period && r.role === 'Native'
+          ? sum + (r.tokens ?? 0) : sum, 0),
+      })
+    }
     const zh = {
       active: '已启用',
       inactive: '已关闭',
@@ -1344,9 +1352,10 @@ window.__ModuleLoader__.load({
             ),
             error && h('p', { role: 'alert' }, t('error')),
             check && h(Diagnostics, { check }),
-            data?.timeline?.length
-              ? h(Trend, { series: data.timeline, period: data.period, pick })
-              : data && h('p', null, t('restart')),
+            data && (!data.timeline?.length || data.timeline.some((b) => !Number.isFinite(b.Native))) &&
+              h('p', { role: 'status' }, t('restart')),
+            data?.timeline?.length > 0 &&
+              h(Trend, { series: recoverNative(data.timeline, rows), period: data.period, pick }),
             rows.length > 0 &&
               h(
                 'details',
