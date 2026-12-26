@@ -8,6 +8,7 @@ import { Circuit, ResourceQueue, invalidate, newTurn, planWave, reserve, watch }
 import { Ledger, excerpt, usageOf, timeline } from './ledger.js'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
+import './dashboard.test.js'
 
 test('legacy dashboard recovers Native from the same period without double counting', () => {
   const source = readFileSync(new URL('./client.js', import.meta.url), 'utf8')
