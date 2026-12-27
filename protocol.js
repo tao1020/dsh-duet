@@ -4,7 +4,7 @@ const text = (description) => ({ type: 'string', required: true, description })
 const list = (description) => ({ type: 'array', items: { type: 'string' }, description })
 export const orderFields = {
   goal: text('Aim for 50–200 Chinese characters: current context, goal, constraints, expected checks/result.'),
-  history: { type: 'boolean', description: 'Share completed turns with the selected providers when needed.' },
+  history: { type: 'boolean', description: 'Share recorded parent history, including the current turn except the running step, with selected providers. Default: isolated.' },
   plan: { type: 'string' },
   scope: list('Files to track or ["READ_ONLY"].'),
   constraints: { type: 'string' },
@@ -120,7 +120,7 @@ export function prepare(order, reviewer = false) {
   const schema = reviewer ? reviewerSchema : reportSchema
   return {
     reviewer,
-    history: !!order.history,
+    history: order.history === true,
     images: [],
     requireImages: order.images,
     prompt: [

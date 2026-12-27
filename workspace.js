@@ -35,15 +35,39 @@ async function checkout(cwd, signal) {
   const common = (await git(cwd, ['rev-parse', '--path-format=absolute', '--git-common-dir'], signal)).trim()
   return { root: path, common: await realpath(common) }
 }
-export async function workspace(parent, order, signal) {
+function checkDirectory(parent, expected) {
   const wd = parent.ctx.get('workingDirectory')
-  if (wd?.host(parent.session)) throw Error('Duet: remote workspaces need native execution.')
-  const base = await realpath(wd ? await wd.ensure(parent, signal) : process.cwd())
+  if (!wd) throw Error('Duet: working directory unavailable.')
+  if (wd.host(parent.session)) throw Error('Duet: remote workspaces need native execution.')
+  const current = wd.get(parent.session)
+  if (!isAbsolute(current) || (expected !== undefined && current !== expected))
+    throw Error('Duet: working directory changed or invalid. Inspect before redispatch.')
+  return current
+}
+
+async function checkRoot(cwd) {
+  if (await realpath(cwd) !== cwd) throw Error('Duet: workspace root redirected. Inspect before redispatch.')
+}
+
+export async function checkActivation(parent, ws) {
+  await checkRoot(ws.cwd)
+  checkDirectory(parent, ws.directory)
+}
+
+export async function workspace(parent, order, signal, previous) {
+  const directory = checkDirectory(parent, previous?.directory)
+  const ensured = await parent.ctx.get('workingDirectory').ensure(parent, signal)
+  if (ensured !== directory) throw Error('Duet: working directory recovered. Inspect before redispatch.')
+  const base = await realpath(directory)
+  if (previous && previous.base !== base) throw Error('Duet: workspace root changed. Inspect before redispatch.')
   const source = await checkout(base, signal)
   let cwd = base
   if (order.worktree !== undefined) {
     if (!source.common || !isAbsolute(order.worktree)) throw Error('Expected an absolute linked Worktree path.')
-    cwd = await realpath(order.worktree)
+    const list = await git(base, ['worktree', 'list', '--porcelain', '-z'], signal)
+    if (!list.split('\0').includes(`worktree ${order.worktree}`)) throw Error('Worktree is not registered.')
+    cwd = order.worktree
+    await checkRoot(cwd)
     const dest = await checkout(cwd, signal)
     if (
       dest.root !== cwd ||
@@ -52,9 +76,8 @@ export async function workspace(parent, order, signal) {
       !(await lstat(join(cwd, '.git'))).isFile()
     )
       throw Error('Not a separate linked Worktree of this repository.')
-    const list = await git(base, ['worktree', 'list', '--porcelain', '-z'], signal)
-    if (!list.split('\0').includes(`worktree ${cwd}`)) throw Error('Worktree is not registered.')
   }
+  if (previous && previous.cwd !== cwd) throw Error('Duet: working directory changed. Inspect before redispatch.')
   const files = [...new Set((order.scope ?? []).filter((f) => f !== 'READ_ONLY' && f !== 'PLUGINS')
     .map((f) => targetName(cwd, f)))]
   const keys = (order.resources ?? []).map((s) => 'resource:' + s.trim().toLowerCase())
@@ -63,12 +86,13 @@ export async function workspace(parent, order, signal) {
     const path = resolve(cwd, file)
     keys.push('file:' + path.normalize('NFC').toLowerCase())
   }
-  return { cwd, keys, files, repo: source.common ?? source.root, git: !!source.common }
+  return { directory, base, cwd, keys, files, repo: source.common ?? source.root, git: !!source.common }
 }
 
 // Called after taking locks. Reject symlinks and pre-existing changes, not
 // just dirty files tracked in the index. Never stash or roll back user work.
 export async function fingerprintsOf(ws) {
+  await checkRoot(ws.cwd)
   const fingerprints = new Map()
   for (const file of ws.files) {
     // External paths are lock keys only. Never probe them with plugin privileges.

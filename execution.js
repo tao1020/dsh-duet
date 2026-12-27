@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { prepare, report } from './protocol.js'
 import { heartbeat, watch, modelFault, sameModel } from './scheduler.js'
-import { preflight, workspace, fingerprintsOf } from './workspace.js'
+import { checkActivation, preflight, workspace, fingerprintsOf } from './workspace.js'
 
 async function collect(child, signal, job) {
   let cleanup
@@ -46,6 +46,8 @@ async function activate(runtime, parent, item, route, job, outer, role, record) 
   }, 1000)
   try {
     return await circuit.run(route.provider, job, signal, async () => {
+      await checkActivation(parent, item.ws)
+      signal.throwIfAborted()
       const childId = randomUUID()
       pending.set(childId, { route, job, item, record, signal })
       try {
@@ -156,11 +158,12 @@ export async function runOrder(runtime, parent, state, item, order, job, signal)
   else ledger.begin(item.id, parent.id, 'Operator', state.operator, order.goal)
   let release
   try {
-    item.ws = await workspace(parent, order, signal)
+    item.ws = await workspace(parent, order, signal, item.ws)
     job.cwd = item.ws.cwd
     release = await locks.acquire(item.id, item.ws.keys, signal)
     signal.throwIfAborted()
     if (state.draining) throw Error('Duet closing; queued order not started.')
+    await checkActivation(parent, item.ws)
     item.before = await preflight(item.ws, signal, state.files.get(item.ws.cwd)?.get(item.key))
     item.review = await executeOperator(runtime, parent, state, item, order, job, signal)
     if (item.after) {

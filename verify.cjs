@@ -77,6 +77,8 @@ async function test() {
   })
   let launch
   let forkAvailable = false
+  let directory = () => __dirname
+  provide('workingDirectory', { host: () => null, get: () => directory(), ensure: async () => directory() })
   provide('subagents', { resolveMaxDepth: () => 1, startActivation: (spec) => launch(spec),
     getProvider: name => name === 'fork' && forkAvailable ? { inheritsParentContext: true } : undefined })
   await c.plugin(host('@deepseek-ai/dsh-tools').default)
@@ -256,19 +258,49 @@ async function test() {
   const answer = (agent, r, assessment = 'Use main and unit tests') =>
     agent.call(review, { orderId: r.orderId, decision: 'ANSWER', assessment })
   const promptsQA = []
+  const ids = new Set()
+  const { Ledger } = host(join(__dirname, 'ledger.js'))
+  const usage = Ledger.prototype.usage
+  const charges = []
+  Ledger.prototype.usage = function (id, n) {
+    charges.push([id, n])
+    return usage.call(this, id, n)
+  }
   launch = async spec => {
+    assert.equal(spec.provider, 'fork')
+    assert.equal(spec.agentPreset, undefined)
+    ids.add(spec.childId)
+    const child = agent(spec.childId, 1)
+    // rc.1 seeds (including an unfinished first turn) never publish on session/event.
+    Object.assign(child.session, {
+      header: { id: child.id, origin: 'subagent', parentSession: a.id, delegationDepth: 1 },
+      inheritedEventCount: 2, firstLiveSeq: 4,
+      events: [{ type: 'turn/start' }, { type: 'assistant/message', data: {
+        usage: { inputTokens: 100, outputTokens: 100 }, message: resultOutput(submitted),
+      } }, { type: 'turn/end' }, { type: 'subagent/descriptor' }],
+    })
+    child.status('running')
+    const emit = (event) => c.emit(scopeTarget(child), 'session/event', child.session, event)
+    emit({ type: 'turn/start', seq: 4, data: { turn: 2 } })
+    emit({ type: 'assistant/message', seq: 5, data: { usage: { inputTokens: 3, outputTokens: 2 } } })
+    child.end()
+    child.status('idle')
+    await child.dispose()
     promptsQA.push(spec.prompt[0].text)
     assert.equal(spec.outputSchema, undefined)
     assert.match(spec.prompt[0].text, /ONLY one JSON object/)
     assert.ok(spec.prompt[0].text.includes('"CLARIFY"'))
     return complete(promptsQA.length === 1 ? ask : submitted)
   }
-  const question = unpack(await a.call(label, work))
+  const question = unpack(await a.call(label, { ...work, history: true }))
   assert.equal(question.status, 'CLARIFY')
   assert.equal(question.reason, ask.reason)
   assert.ok((await a.call(review, verdict(question))).isError)
   assert.ok((await answer(a, question, ' ')).isError)
   const resumed = unpack(await answer(a, question))
+  Ledger.prototype.usage = usage
+  assert.equal(ids.size, 2)
+  assert.deepEqual(charges, [[question.orderId, 5], [question.orderId, 5]])
   assert.equal(resumed.orderId, question.orderId)
   assert.equal(resumed.status, 'SUBMITTED')
   for (const fragment of [work.goal, work.constraints, ask.reason, ask.evidence, 'Use main and unit tests'])
@@ -278,6 +310,14 @@ async function test() {
   assert.match(text(await a.call(review, verdict(resumed))), /^ACCEPT/)
   a.end()
   launch = async () => complete(ask)
+  const moved = unpack(await a.call(label, work))
+  directory = () => join(__dirname, 'docs')
+  const blocked = unpack(await answer(a, moved))
+  assert.equal(blocked.status, 'BLOCKED')
+  assert.match(blocked.reason, /working directory changed/)
+  directory = () => __dirname
+  await a.call(review, verdict(blocked, 'INVESTIGATE'))
+  a.end()
   const twice = unpack(await a.call(label, work))
   const stillMissing = unpack(await answer(a, twice))
   assert.equal(stillMissing.status, 'BLOCKED')
@@ -808,7 +848,7 @@ async function test() {
   const scratch = await fs.mkdtemp(join(root, 'duet-write-'))
   const file = join(scratch, 'example.js')
   let writes = 0
-  provide('workingDirectory', { host: () => null, ensure: async () => preset === 'danger-full-access' ? join(scratch, 'child') : scratch })
+  directory = () => preset === 'danger-full-access' ? join(scratch, 'child') : scratch
   const removeWrite = c.tools.register(
     defineTool({
       name: 'write',
@@ -904,7 +944,7 @@ async function test() {
     assert.equal(require('node:path').dirname(scratch), root)
     assert.ok(require('node:path').basename(scratch).startsWith('duet-write-'))
     await fs.rm(scratch, { recursive: true })
-    c.set('workingDirectory', undefined)
+    directory = () => __dirname
   }
   console.log('PASS scoped filesystem write and concurrent modification veto')
   launch = async (spec) => {
