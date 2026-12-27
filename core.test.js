@@ -345,6 +345,21 @@ test('unknown usage is not zero, retention preserves totals and unfinished work'
   assert.ok(!excerpt('token=abcdef').includes('abcdef'))
   l.close()
 })
+function localParent(path) {
+  const wd = { host: () => undefined, get: () => path, ensure: () => path }
+  return { ctx: { get: () => wd } }
+}
+test('never inherit history implicitly or fall back to another workspace', async () => {
+  assert.equal(prepare({ goal: 'inspect', history: 'false' }).history, false)
+  await assert.rejects(workspace({ ctx: { get: () => undefined } }, {}, signal), /unavailable/)
+  await assert.rejects(workspace(localParent('relative'), {}, signal), /invalid/)
+  const parent = localParent('/original/child')
+  const wd = parent.ctx.get()
+  wd.ensure = () => '/original'
+  await assert.rejects(workspace(parent, {}, signal), /recovered/)
+  wd.host = () => ({ id: 'remote' })
+  await assert.rejects(workspace(parent, {}, signal), /remote/)
+})
 test('temporary real Git checkout: sibling worktree, target collisions and symlink protection', async (t) => {
   const root = await temporary(t, 'duet-test-')
   function git(...args) {
@@ -370,13 +385,14 @@ test('temporary real Git checkout: sibling worktree, target collisions and symli
   await writeFile(join(root, 'a'), 'original')
   git('add', 'a')
   git('commit', '-m', 'test')
-  const parent = { ctx: { get: () => ({ host: () => undefined, ensure: () => root }) } }
+  const parent = localParent(root)
   const ws = await workspace(parent, { scope: ['a'] }, signal)
   await preflight(ws, signal)
-  const other = { ctx: { get: () => ({ host: () => undefined, ensure: () => dirname(root) }) } }
+  const other = localParent(dirname(root))
   const sub = await mkdtemp(join(root, 'child-'))
-  const nested = { ctx: { get: () => ({ host: () => undefined, ensure: () => sub }) } }
+  const nested = localParent(sub)
   const external = await workspace(nested, { scope: ['../a', join(root, 'a')] }, signal)
+  assert.equal(external.cwd, sub)
   assert.deepEqual(external.files, [join(root, 'a')])
   assert.deepEqual(external.keys, ws.keys)
   assert.equal((await preflight(external, signal)).size, 0)
@@ -389,6 +405,10 @@ test('temporary real Git checkout: sibling worktree, target collisions and symli
   await assert.rejects(preflight({ ...ws, files: ['alias'] }, signal), /Symlink/)
   git('worktree', 'add', '--detach', 'linked', 'HEAD')
   const isolated = await workspace(parent, { scope: ['a'], worktree: join(root, 'linked') }, signal)
+  await symlink('linked', join(root, 'indirect'))
+  await assert.rejects(preflight({ ...isolated, cwd: join(root, 'indirect') }, signal), /redirected/)
+  for (const path of ['indirect', 'missing', 'child/../linked'])
+    await assert.rejects(workspace(parent, { worktree: `${root}/${path}` }, signal), /not registered/)
   assert.equal(isolated.repo, ws.repo)
   await preflight(isolated, signal)
   await assert.rejects(workspace(parent, { scope: ['a'], worktree: root }, signal), /separate/)
