@@ -1,4 +1,5 @@
 import { policy } from './scheduler.js'
+import { periodFormat } from './ledger.js'
 export function dashboard(runtime, config, request) {
   const { ledger, running, locks, ctx } = runtime
   const { action, session, mode, period, id } = request
@@ -59,13 +60,16 @@ export function dashboard(runtime, config, request) {
       jobs: !!ctx.get('jobs'),
       restored: runtime.restored ?? null,
     }
+  // Invalid display options must never produce a successful write followed by a failed read.
+  periodFormat(period)
+  if (request.recent !== undefined && typeof request.recent !== 'boolean') throw Error('Invalid range')
   if (action === 'close') {
-    if (active.has(id) || typeof id !== 'string' || !ledger.unresolved(session).some((r) => r.id === id))
+    if (active.has(id) || typeof id !== 'string' || typeof session !== 'string' || !ledger.isUnresolved(session, id))
       throw Error('Not an interrupted order')
     ledger.finish(id, 'CLOSED')
   } else if (action === 'prune') ledger.prune(Date.now())
   else if (action !== 'summary') throw Error('Unknown request')
-  const data = ledger.summary(period)
+  const data = ledger.summary(period, request.recent)
   data.policy = policy(config, ctx?.subagents?.maxActiveSubagents)
   for (const row of data.history) if (row.ended === null) row.live = active.has(row.id)
   return data

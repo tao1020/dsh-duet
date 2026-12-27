@@ -3,6 +3,11 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 
+const MAX = Number.MAX_SAFE_INTEGER
+// Guard reads too: an older database may already contain an int64 that node:sqlite cannot return.
+const detailUsage = `CASE WHEN tokens BETWEEN 0 AND ${MAX} THEN tokens END AS tokens,
+  CASE WHEN tokens IS NOT NULL AND tokens NOT BETWEEN 0 AND ${MAX} THEN 1 ELSE missing END AS missing`
+
 export function excerpt(value, limit = 500) {
   return String(value ?? '')
     .replace(/-----BEGIN [^-]*PRIVATE KEY-----[\s\S]*/gi, '[redacted]')
@@ -15,15 +20,25 @@ export function excerpt(value, limit = 500) {
 }
 export function usageOf(event) {
   if (!['assistant/message', 'assistant/attempt'].includes(event.type)) return undefined
-  const u = event.data.usage ?? event.data.stream?.findLast((b) => b.chunk?.type === 'usage')?.chunk.usage
+  const stream = event.data?.stream
+  const u = event.data?.usage ??
+    (Array.isArray(stream) && stream.findLast((b) => b?.chunk?.type === 'usage')?.chunk.usage)
   if (!u) return null
   const counts = [u.inputTokens, u.outputTokens, u.cacheReadTokens ?? 0, u.cacheWriteTokens ?? 0]
-  return counts.every((x) => Number.isSafeInteger(x) && x >= 0) ? counts.reduce((a, b) => a + b, 0) : null
+  if (!counts.every((x) => Number.isSafeInteger(x) && x >= 0)) return null
+  const sum = counts.reduce((a, b) => a + b, 0)
+  return Number.isSafeInteger(sum) ? sum : null
+}
+
+export function periodFormat(period = 'day') {
+  if (!['day', 'week', 'month'].includes(period)) throw Error('Invalid period')
+  return { day: '%Y-%m-%d', week: '%G-W%V', month: '%Y-%m' }[period]
 }
 
 // Local calendar boundaries, including ISO weeks crossing a year boundary.
-export function timeline(rows, period, now = new Date()) {
+function calendar(period, now) {
   const cursor = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()))
+  const today = cursor.toISOString().slice(0, 10)
   if (period === 'month') cursor.setUTCDate(1)
   if (period === 'week') cursor.setUTCDate(cursor.getUTCDate() + 4 - (cursor.getUTCDay() || 7))
   const buckets = new Map()
@@ -34,8 +49,11 @@ export function timeline(rows, period, now = new Date()) {
       period === 'week'
         ? `${year}-W${String(number).padStart(2, '0')}`
         : cursor.toISOString().slice(0, period === 'day' ? 10 : 7)
+    const start = new Date(cursor)
+    if (period === 'week') start.setUTCDate(start.getUTCDate() - 3) // ISO Thursday → Monday
     buckets.set(key, {
       period: key,
+      start: start.toISOString().slice(0, 10),
       Pilot: 0,
       Operator: 0,
       Reviewer: 0,
@@ -49,13 +67,29 @@ export function timeline(rows, period, now = new Date()) {
     if (period === 'month') cursor.setUTCMonth(cursor.getUTCMonth() - 1)
     else cursor.setUTCDate(cursor.getUTCDate() - (period === 'week' ? 7 : 1))
   }
+  return { buckets, today }
+}
+
+function aggregate(rows, buckets) {
   for (const r of rows) {
     const b = buckets.get(r.period)
     if (!b) continue
-    b[r.role] += r.tokens
+    const sum = b[r.role] + r.tokens
+    if (Number.isSafeInteger(sum)) b[r.role] = sum
+    else {
+      // This model's tokens were omitted, not its runs. Count each affected run only once.
+      b.missing += r.runs - r.missing
+      b.partialRoles ??= []
+      if (!b.partialRoles.includes(r.role)) b.partialRoles.push(r.role)
+    }
     for (const k of ['runs', 'missing', 'accepted', 'rework', 'takeovers']) b[k] += r[k]
   }
   return [...buckets.values()].reverse()
+}
+
+export function timeline(rows, period, now = new Date()) {
+  periodFormat(period)
+  return aggregate(rows, calendar(period, now).buckets)
 }
 
 export class Ledger {
@@ -77,9 +111,9 @@ export class Ledger {
     if (!row) return
     const n = usageOf(event)
     if (n !== undefined) {
-      row.tokens += n ?? 0
-      row.missing ||= n === null
-      const source = event.data.message?.source
+      if (n === null || n > MAX - row.tokens) row.missing = true
+      else row.tokens += n
+      const source = event.data?.message?.source
       if (source?.provider && source.model) row.route ??= source
     }
     if (event.type !== 'turn/end') return
@@ -134,11 +168,14 @@ export class Ledger {
   }
   usage(id, n) {
     if (n === undefined) return
+    const valid = Number.isSafeInteger(n) && n >= 0
+    const value = valid ? n : 0
     this.db
       .prepare(
-        'UPDATE detail SET tokens=coalesce(tokens,0)+?,missing=max(missing,?) WHERE id=? AND ended IS NULL',
+        `UPDATE detail SET tokens=CASE WHEN coalesce(tokens,0)<=? THEN coalesce(tokens,0)+? ELSE tokens END,
+          missing=max(missing,?,coalesce(tokens,0)>?) WHERE id=? AND ended IS NULL`,
       )
-      .run(n ?? 0, Number(n === null), id)
+      .run(MAX - value, value, Number(!valid), MAX - value, id)
   }
   report(id, status, evidence) {
     this.db
@@ -162,14 +199,16 @@ export class Ledger {
   settle(id, status, takeover, now) {
     const db = this.db
     const r = db
-      .prepare('UPDATE detail SET ended=?,status=?,takeover=? WHERE id=? AND ended IS NULL RETURNING *')
+      .prepare(`UPDATE detail SET ended=?,status=?,takeover=? WHERE id=? AND ended IS NULL
+        RETURNING started,role,model,takeover,${detailUsage}`)
       .get(now, status, Number(takeover), id)
     if (r)
       db.prepare(
         `INSERT INTO totals VALUES(date(?/1000,'unixepoch','localtime'),?,?,1,?,?,?,?,?,?)
         ON CONFLICT(day,role,model) DO UPDATE SET runs=runs+1,accepted=accepted+excluded.accepted,
-        rework=rework+excluded.rework,takeovers=takeovers+excluded.takeovers,tokens=tokens+excluded.tokens,
-        missing=missing+excluded.missing,ms=ms+excluded.ms`,
+        rework=rework+excluded.rework,takeovers=takeovers+excluded.takeovers,
+        tokens=CASE WHEN tokens<=${MAX}-excluded.tokens THEN tokens+excluded.tokens ELSE tokens END,
+        missing=missing+max(excluded.missing,tokens>${MAX}-excluded.tokens),ms=ms+excluded.ms`,
       ).run(
         r.started,
         r.role,
@@ -192,23 +231,35 @@ export class Ledger {
       )
       .all(session)
   }
-  summary(period = 'day') {
-    const format = { day: '%Y-%m-%d', week: '%G-W%V', month: '%Y-%m' }[period]
-    if (typeof format !== 'string') throw Error('Invalid period')
+  isUnresolved(session, id) {
+    return !!this.db.prepare('SELECT 1 FROM detail WHERE id=? AND session=? AND ended IS NULL').get(id, session)
+  }
+  summary(period = 'day', recent = false, now = new Date()) {
+    const format = periodFormat(period)
+    const { buckets, today } = calendar(period, now)
+    const range = recent ? [[...buckets.values()].at(-1).start, today] : []
+    // total() avoids integer SUM overflow. Non-negative integer totals are exact through MAX.
     const totals = this.db
       .prepare(
         `SELECT strftime(?,day) AS period,role,model,sum(runs) runs,sum(accepted) accepted,
-      sum(rework) rework,sum(takeovers) takeovers,sum(tokens) tokens,sum(missing) missing,sum(ms) ms
-      FROM totals GROUP BY period,role,model ORDER BY period DESC,role,model`,
+      sum(rework) rework,sum(takeovers) takeovers,total(tokens) tokens,sum(missing) missing,sum(ms) ms
+      FROM totals ${recent ? 'WHERE day BETWEEN ? AND ?' : ''}
+      GROUP BY period,role,model ORDER BY period DESC,role,model`,
       )
-      .all(format)
+      .all(format, ...range)
+    for (const row of totals) {
+      if (!Number.isSafeInteger(row.tokens) || row.tokens < 0) {
+        row.tokens = 0
+        row.missing = row.runs
+      }
+    }
     const history = this.db
       .prepare(
-        `SELECT id,session,started,ended,role,model,status,goal,tokens,missing,takeover,evidence FROM detail
-      ORDER BY ended IS NULL DESC,started DESC LIMIT 200`,
+        `SELECT id,session,started,ended,role,model,status,goal,${detailUsage},takeover,evidence FROM detail
+      ORDER BY ended IS NULL DESC,started DESC,id LIMIT 200`,
       )
       .all()
-    return { totals, history, timeline: timeline(totals, period), period }
+    return { totals, history, timeline: aggregate(totals, buckets), period, recent }
   }
   close() {
     this.db.close()

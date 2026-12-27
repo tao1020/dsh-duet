@@ -6,10 +6,34 @@ window.__ModuleLoader__.load({
     const ns = 'dsh-duet'
     // A pre-Native host already includes these runs, but serializes their token sum as null.
     function recoverNative(series, rows) {
-      return series.map((b) => Number.isFinite(b.Native) ? b : {
-        ...b,
-        Native: rows.reduce((sum, r) => r.period === b.period && r.role === 'Native'
-          ? sum + (r.tokens ?? 0) : sum, 0),
+      return series.map((b) => {
+        if (Number.isSafeInteger(b.Native)) return b
+        let Native = 0, missing = b.missing ?? 0
+        for (const r of rows) {
+          if (r.period !== b.period || r.role !== 'Native') continue
+          const sum = Native + (r.tokens ?? 0)
+          if (Number.isSafeInteger(sum)) Native = sum
+          else missing += (r.runs ?? 1) - (r.missing ?? 0)
+        }
+        return missing === (b.missing ?? 0) ? { ...b, Native }
+          : { ...b, Native, missing, partialRoles: [...(b.partialRoles ?? []), 'Native'] }
+      })
+    }
+    // Model totals include partial contributions even on hosts with older timeline payloads.
+    function insights(series, rows) {
+      const groups = Map.groupBy(rows, (r) => r.period)
+      return recoverNative(series, rows).map((b) => {
+        const byRole = new Map()
+        const models = groups.get(b.period) ?? []
+        let ms = models.length ? 0 : null
+        for (const row of models) {
+          const stats = byRole.get(row.role) ?? { runs: 0, missing: 0 }
+          stats.runs += row.runs
+          stats.missing += row.missing ?? 0
+          byRole.set(row.role, stats)
+          ms += row.ms
+        }
+        return { ...b, byRole, ms }
       })
     }
     const zh = {
@@ -45,6 +69,14 @@ window.__ModuleLoader__.load({
       month: '月',
       refresh: '刷新',
       totals: '用量趋势',
+      recent: '图表范围',
+      archive: '全部周期',
+      selected: '所选周期',
+      metric: '趋势指标',
+      average: '平均每次耗时（秒）',
+      gaps: '用量不完整',
+      clearFilters: '清除筛选',
+      outdated: '刷新失败，仍显示上次数据。',
       history: '最近 200 条记录',
       unknown: '未知',
       empty: '还没有协作记录。可在设置中配置 Operator，再从会话输入框开启 Duet。',
@@ -107,7 +139,7 @@ window.__ModuleLoader__.load({
       live: '进行中',
       attention: '需关注',
       finished: '已结束',
-      search: '搜索任务、会话、状态或模型',
+      search: '搜索任务、记录 ID、会话、状态或模型',
       noMatch: '没有匹配的记录',
       overview: '协作概览',
       restart: '请在任务结束后重启 DSH，以加载新版统计服务。',
@@ -183,6 +215,14 @@ window.__ModuleLoader__.load({
       month: 'Month',
       refresh: 'Refresh',
       totals: 'Usage trends',
+      recent: 'Chart range',
+      archive: 'All periods',
+      selected: 'Selected period',
+      metric: 'Trend metric',
+      average: 'Mean seconds per run',
+      gaps: 'Incomplete usage',
+      clearFilters: 'Clear filters',
+      outdated: 'Refresh failed. Showing previous data.',
       history: 'Latest 200 records',
       unknown: 'Unknown',
       empty: 'No orders yet. Configure Operator in Settings, then enable Duet in the composer.',
@@ -246,7 +286,7 @@ window.__ModuleLoader__.load({
       live: 'Live',
       attention: 'Needs attention',
       finished: 'Finished',
-      search: 'Search tasks, sessions, status or models',
+      search: 'Search tasks, record IDs, sessions, status or models',
       noMatch: 'No matching records',
       overview: 'Activity',
       restart: 'Restart DSH after active tasks finish to load the updated statistics service.',
@@ -733,8 +773,10 @@ window.__ModuleLoader__.load({
             h('p', { role: 'status' }, saving ? t('loading') : notice ? t(notice) : ''),
           )
         }
-        async function request(payload) {
-          const result = await ctx.connection.rpc.call('/dsh-duet', 'api', payload, AbortSignal.timeout(8000))
+        async function request(payload, signal) {
+          const deadline = AbortSignal.timeout(8000)
+          const result = await ctx.connection.rpc.call('/dsh-duet', 'api', payload,
+            signal ? AbortSignal.any([signal, deadline]) : deadline)
           if (!result.ok) throw Error(result.error.code)
           return result.value
         }
@@ -1078,30 +1120,47 @@ window.__ModuleLoader__.load({
           h('i', { className: 'dot', style: { background: roleColor(role) }, 'aria-hidden': true })
         const roleColor = (role) => role === 'Native' ? '#a855f7' : `var(--${role})`
         const number = (n) => n.toLocaleString()
-        const total = (b) => roles.reduce((sum, role) => sum + (b[role] ?? 0), 0)
-        function segment(keys, value, choose, label, render = t) {
+        const amount = (value, missing) => !Number.isSafeInteger(value) || value < 0 || (missing && !value)
+          ? t('unknown') : number(value) + (missing ? '*' : '')
+        const tokens = (r) => amount(r.tokens, r.missing)
+        function segment(keys, value, choose, label, render = t, disabled = false) {
           return h(
             'div',
             { className: 'segment', role: 'group', 'aria-label': label },
             keys.map((k) =>
               h(
                 'button',
-                { type: 'button', key: k, 'aria-pressed': k === value, onClick: () => choose(k) },
+                { type: 'button', key: k, disabled, 'aria-pressed': k === value, onClick: () => choose(k) },
                 render(k),
               ),
             ),
           )
         }
-        function Trend({ series, period, pick }) {
-          const [focus, select] = useState(null)
-          const current = series.find((b) => b.period === focus) ?? series.at(-1)
+        function Trend({ series, current, select, period, pick, busy }) {
+          const [metric, changeMetric] = useState('Tokens')
+          const byRuns = metric === 'runs'
+          const unit = byRuns ? t('runs') : 'Tokens'
+          const value = (b, k) => byRuns ? b.byRole.get(k)?.runs ?? 0 : b[k] ?? 0
+          const total = (b) => byRuns ? b.runs : roles.reduce((sum, k) => sum + value(b, k), 0)
+          const display = (b, k) => {
+            const stats = k ? b.byRole.get(k) : b
+            if (!stats?.runs) return '—'
+            return amount(k ? value(b, k) : total(b), !byRuns && (stats.missing || b.partialRoles?.includes(k)))
+          }
           const max = Math.max(1, ...series.map(total))
-          const label = (b) =>
-            [
-              b.period,
-              ...roles.map((k) => `${t(k)}: ${number(b[k] ?? 0)}`),
-              b.missing ? t('incomplete') : '',
-            ].join(' · ')
+          const label = (b) => [b.period, `${unit}: ${display(b)}`,
+            ...roles.map((k) => `${t(k)}: ${display(b, k)}`),
+            !b.runs ? t('noUsage') : b.missing ? t('incomplete') : '',
+          ].filter(Boolean).join(' · ')
+          function navigate(e, index) {
+            if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return
+            const last = series.length - 1
+            const next = { Home: 0, End: last, ArrowLeft: Math.max(0, index - 1), ArrowRight: Math.min(last, index + 1) }[e.key]
+            if (!Number.isInteger(next)) return
+            e.preventDefault()
+            e.currentTarget.parentElement.children[next].focus()
+            select(series[next].period)
+          }
           return h(
             'section',
             { className: 'board' },
@@ -1109,6 +1168,7 @@ window.__ModuleLoader__.load({
               'div',
               { className: 'row spread' },
               h('h2', null, t('totals')),
+              segment(['Tokens', 'runs'], metric, changeMetric, t('metric'), (k) => k === 'runs' ? t(k) : k),
               segment(
                 ['day', 'week', 'month'],
                 period,
@@ -1117,6 +1177,8 @@ window.__ModuleLoader__.load({
                   pick(k)
                 },
                 t('period'),
+                t,
+                busy,
               ),
             ),
             h(
@@ -1124,8 +1186,8 @@ window.__ModuleLoader__.load({
               { className: 'plot' },
               h(
                 'div',
-                { className: 'bars' },
-                series.map((b) =>
+                { className: 'bars', role: 'group', 'aria-label': t('period') + ' · ' + unit },
+                series.map((b, index) =>
                   h(
                     'button',
                     {
@@ -1134,6 +1196,8 @@ window.__ModuleLoader__.load({
                       'aria-label': label(b),
                       title: label(b),
                       'aria-pressed': current === b,
+                      tabIndex: current === b ? 0 : -1,
+                      onKeyDown: (e) => navigate(e, index),
                       onClick: () => select(b.period),
                     },
                     h(
@@ -1144,8 +1208,8 @@ window.__ModuleLoader__.load({
                           key: k,
                           style: {
                             background: roleColor(k),
-                            height: (100 * (b[k] ?? 0)) / max + '%',
-                            minHeight: b[k] ? 2 : 0,
+                            height: (100 * value(b, k)) / max + '%',
+                            minHeight: value(b, k) ? 2 : 0,
                           },
                         }),
                       ),
@@ -1157,22 +1221,14 @@ window.__ModuleLoader__.load({
               h(
                 'aside',
                 { 'aria-live': 'polite' },
-                h('span', { className: 'quiet' }, current.period, ' · Tokens'),
-                h(
-                  'strong',
-                  { className: 'number' },
-                  current.runs
-                    ? current.missing && !total(current)
-                      ? t('unknown')
-                      : number(total(current)) + (current.missing ? '*' : '')
-                    : '—',
-                ),
+                h('span', { className: 'quiet' }, current.period, ' · ', unit),
+                h('strong', { className: 'number' }, display(current)),
                 roles.map((k) =>
                   h(
                     'div',
                     { key: k, className: 'row spread' },
                     h('span', null, dot(k), t(k)),
-                    h('b', null, current.runs && (!current.missing || current[k]) ? number(current[k] ?? 0) : '—'),
+                    h('b', null, display(current, k)),
                   ),
                 ),
               ),
@@ -1183,6 +1239,9 @@ window.__ModuleLoader__.load({
               ['runs', 'accepted', 'rework', 'takeovers'].map((k) =>
                 h('span', { key: k }, t(k), ' ', h('strong', null, current[k])),
               ),
+              current.runs > 0 && Number.isFinite(current.ms) && h('span', null, t('average'), ' ',
+                h('strong', null, (current.ms / current.runs / 1000).toFixed(1))),
+              current.missing > 0 && h('span', null, t('gaps'), ' ', h('strong', null, `${current.missing}/${current.runs}`)),
               !current.runs && h('span', null, t('noUsage')),
             ),
             h(
@@ -1203,50 +1262,78 @@ window.__ModuleLoader__.load({
         }
         function Dashboard() {
           const [period, pick] = useState('day'),
+            [focus, select] = useState(null),
+            [scope, setScope] = useState('recent'),
+            [gaps, onlyGaps] = useState(false),
             [data, set] = useState(null),
             [check, inspect] = useState(null),
-            [error, fail] = useState(false),
+            [outdated, markOutdated] = useState(false),
+            [error, fail] = useState(null),
             [busy, lock] = useState(false),
             [query, search] = useState(''),
             [role, filterRole] = useState('all'),
             [filter, choose] = useState('all'),
             [count, show] = useState(20)
-          const seq = useRef(0),
-            pending = useRef(false)
+          const pending = useRef(null)
           async function load(action = 'summary', extra = {}, quiet = false) {
             if (quiet && pending.current) return
-            const id = ++seq.current
-            pending.current = true
+            pending.current?.abort()
+            const controller = new AbortController()
+            pending.current = controller
             lock(!quiet)
             try {
-              const reply = await request({ action, period, ...extra })
-              if (seq.current !== id) return
-              fail(false)
+              const reply = await request({ action, period, recent: scope !== 'archive', ...extra }, controller.signal)
+              if (controller.signal.aborted) return
+              fail(null)
               if (action === 'check') inspect(reply)
-              else set({ ...reply, time: new Date() })
-            } catch {
-              if (seq.current === id) fail(true)
+              else {
+                set({ ...reply, time: new Date() })
+                markOutdated(false)
+              }
+            } catch (err) {
+              if (controller.signal.aborted) return
+              if (err.message === 'forbidden') {
+                set(null)
+                inspect(null)
+                fail('forbidden')
+              } else if (action === 'summary') markOutdated(true)
+              else fail('error')
             } finally {
-              if (seq.current === id) {
+              if (pending.current === controller) {
                 lock(false)
-                pending.current = false
+                pending.current = null
               }
             }
           }
+          const archive = scope === 'archive'
           useEffect(() => {
             load()
-            const timer = setInterval(() => {
+            const refresh = () => {
               if (!document.hidden) load('summary', {}, true)
-            }, 15000)
-            return () => {
-              clearInterval(timer)
-              seq.current++
             }
-          }, [period])
+            const timer = setInterval(refresh, 15000)
+            const off = ctx.on('connection/reset', () => {
+              set(null)
+              inspect(null)
+              load()
+            })
+            document.addEventListener('visibilitychange', refresh)
+            return () => {
+              off()
+              clearInterval(timer)
+              document.removeEventListener('visibilitychange', refresh)
+              pending.current?.abort()
+              pending.current = null
+            }
+          }, [period, archive])
           const button = (key, click) =>
             h('button', { type: 'button', disabled: busy, onClick: click }, t(key))
-          const tokens = (r) => (r.missing || r.tokens == null ? t('unknown') : number(r.tokens))
-          const rows = data?.totals ?? [],
+          const totals = data?.totals ?? [],
+            series = insights(data?.timeline ?? [], totals),
+            current = series.find((b) => b.period === focus) ?? series.at(-1),
+            periods = new Set(series.map((b) => b.period)),
+            rows = !current || archive ? totals : scope === 'selected'
+              ? totals.filter((r) => r.period === current.period) : totals.filter((r) => periods.has(r.period)),
             max = rows.reduce((v, r) => Math.max(v, r.tokens), 1),
             records = data?.history ?? []
           const caption = (r) => {
@@ -1264,7 +1351,8 @@ window.__ModuleLoader__.load({
           const visible = records.filter(
             (r) =>
               (role === 'all' || r.role === role) &&
-              [caption(r), r.session, r.status, status(r), r.model, r.goal]
+              (!gaps || r.missing || (r.ended != null && r.tokens == null)) &&
+              [caption(r), r.session, r.status, status(r), r.model, r.goal, r.id]
                 .join(' ')
                 .toLowerCase()
                 .includes(query.trim().toLowerCase()),
@@ -1343,31 +1431,35 @@ window.__ModuleLoader__.load({
                 { className: 'row' },
                 h(
                   'span',
-                  { className: 'quiet', role: 'status' },
+                  { className: 'quiet' },
                   busy ? t('loading') : data ? t('updated') + ' ' + data.time.toLocaleTimeString() : '',
                 ),
                 button('refresh', () => load()),
                 button('check', () => (check ? inspect(null) : load('check'))),
               ),
             ),
-            error && h('p', { role: 'alert' }, t('error')),
+            error && h('p', { role: 'alert' }, t(error)),
+            outdated && (data || !error) && h('p', { role: 'alert' }, t(data ? 'outdated' : 'error')),
             check && h(Diagnostics, { check }),
             data && (!data.timeline?.length || data.timeline.some((b) => !Number.isFinite(b.Native))) &&
               h('p', { role: 'status' }, t('restart')),
-            data?.timeline?.length > 0 &&
-              h(Trend, { series: recoverNative(data.timeline, rows), period: data.period, pick }),
-            rows.length > 0 &&
+            current && h(Trend, { series, current, select, period: data.period, pick, busy }),
+            data &&
               h(
                 'details',
                 null,
                 h('summary', null, t('breakdown')),
-                h(
+                current && segment(['selected', 'recent', 'archive'], scope, setScope, t('breakdown'),
+                  (k) => k === 'selected' ? `${t(k)} · ${current.period}` : t(k), busy),
+                archive && data.recent ? h('p', null, t(busy ? 'loading' : 'unavailable')) :
+                !rows.length ? h('p', { className: 'quiet' }, t('noUsage')) : h(
                   'div',
                   { className: 'scroll', tabIndex: 0 },
                   h(
                     'table',
                     null,
-                    h('caption', null, t(data.period ?? period) + ' · ' + t('totals')),
+                    h('caption', null, t(data.period ?? period) + ' · ' + t('totals'),
+                      rows.some((r) => r.missing) ? ' * ' + t('incomplete') : ''),
                     h(
                       'thead',
                       null,
@@ -1401,7 +1493,7 @@ window.__ModuleLoader__.load({
                             'td',
                             null,
                             tokens(r),
-                            !r.missing && h('meter', { 'aria-hidden': true, value: r.tokens, max }),
+                            r.tokens > 0 && h('meter', { 'aria-hidden': true, value: r.tokens, max }),
                           ),
                           h('td', null, (r.ms / 1000).toFixed(1)),
                           [r.runs, r.accepted, r.rework, r.takeovers].map((v, i) => h('td', { key: i }, v)),
@@ -1457,7 +1549,22 @@ window.__ModuleLoader__.load({
                 ),
               ),
             ),
-            data && !matches.length && h('p', null, t(records.length ? 'noMatch' : 'empty')),
+            h('div', { className: 'row' },
+              h('button', { type: 'button', 'aria-pressed': gaps, onClick: () => {
+                onlyGaps(!gaps)
+                show(20)
+              } }, t('gaps')),
+              (gaps || query || role !== 'all' || filter !== 'all') && h('button', {
+                type: 'button', onClick: () => {
+                  onlyGaps(false)
+                  search('')
+                  filterRole('all')
+                  choose('all')
+                  show(20)
+                },
+              }, t('clearFilters')),
+            ),
+            data && !matches.length && h('p', { role: 'status' }, t(records.length ? 'noMatch' : 'empty')),
             h('div', null, matches.slice(0, count).map(record)),
             matches.length > count && button('more', () => show(count + 20)),
           )
